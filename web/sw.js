@@ -13,7 +13,7 @@ const VERSION = "2026-12-19";
 const PREFIX = "account-scanner-";          // other sites on this domain share Cache Storage: only touch ours
 const CACHE = PREFIX + VERSION;
 const SCOPE = new URL(self.registration.scope);
-const APP = ["./", "./index.html", "./style.css", "./app.js", "./engine.js", "./ocr.js", "./format.js", "./manifest.webmanifest", "./icon.svg"];
+const APP = ["./", "./index.html", "./style.css", "./app.js", "./engine.js", "./ocr.js", "./format.js", "./fusion.js", "./manifest.webmanifest", "./icon.svg"];
 
 self.addEventListener("install", (e) => {
   // install fails (and the old worker stays) unless every app file was cached

@@ -22,8 +22,9 @@ It is built for real shop books: messy handwriting, missing decimal points (`480
    - a dash before a number means whole cedis (`- 200`);
    - easily confused digits (1↔7, 5↔6, 3↔8, 4↔9: the "B or 13?" problem).
 5. **Read the money twice.** A small amount reader of our own (trained only on handwritten amounts) reads every amount again, and the spot where a missing amount should be. Two readings that agree settle small doubts; two that differ are shown to you with both values. Money is recognised by its `.00`: a `7.00` on the line wins over a stray `1` (usually a misread `(1)`), and no quantity written means one sold.
-6. **Use context.** A price book learned from your saved pages breaks ties ("Bigoo Cola (1) is always 4.00") and flags disagreements. It never overrides what is written.
-7. **Check and save.** A "To check" list shows each doubtful line with its photo crop. You tap the right value, the total updates, and the day can be downloaded as CSV.
+6. **Use context.** Prices from your saved pages, and from the other lines of the same page ("Tampico (2) 14.00" makes "Tampico 1.00" doubtful), break ties and flag disagreements. A known price is shown first only against an unusual written one, and that line is always to check.
+7. **Double-check with a second photo (optional).** Photograph the same page again: the two readings are merged line by line. Any line the photos read differently, or that only one photo found, goes to "To check". Agreeing never clears a doubt (both photos see the same handwriting).
+8. **Check and save.** A "To check" list shows each doubtful line with its photo crop. You tap the right value, the total updates, and the day can be downloaded as CSV.
 
 ## Two ways to use it
 

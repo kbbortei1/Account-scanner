@@ -59,7 +59,10 @@ def _normalise(raw: str) -> tuple[str, bool]:
     """Returns (digits-and-dots, whether letters had to be guessed as digits)."""
     out = []
     guessed = False
-    for ch in raw.strip():
+    # A squiggle followed by a visible zero fills just one pesewa position.
+    text = re.sub(r"(?<=\d)[wWmn]0$", "o0", raw.strip())
+    text = re.sub(r"(?<=[1-9])[uU]$", "uu", text)
+    for ch in text:
         if ch.isdigit():
             out.append(ch)
         elif ch in _SEPARATORS:
@@ -81,6 +84,8 @@ def looks_like_amount(text: str) -> bool:
     t = text.strip()
     if not t or t.startswith("("):
         return False
+    if re.fullmatch(r"\d+[OoUu]{2}", t):
+        return True
     real_digits = sum(c.isdigit() for c in t)
     if real_digits == 0:
         return False  # "uw" alone is too ambiguous; it needs a real digit like "4W"
@@ -138,6 +143,10 @@ def parse_amount(raw: str) -> AmountReading:
             add(int(d[:-1]), 0.3, "last zero may be part of a squiggled .00")
         else:
             add(int(d), 0.6, "whole number written without .00")
+
+    # "40u" can be 4.00 or 40.00. Let a known price break the tie.
+    if re.fullmatch(r"\d+0[uU]", raw.strip()):
+        add(int(raw.strip()[:-1]), 0.75, "last mark may stand for both zeros")
 
     # a squiggle read as "w"/"n" may be one 0, not two ("30n0" = 30.00)
     if any(ch in _DOUBLE_ZERO for ch in raw):

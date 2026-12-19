@@ -166,3 +166,7 @@ input { display:block; width:100%; min-height:48px; background:white; border:1px
 .amountfield span { flex:none; white-space:nowrap }
 /* the day screen's title already has a double rule */
 [data-screen="day"] .totalbox { border-top:0 }
+
+/* double-check with a second photo */
+.double { margin:22px 0 6px }
+.double p { margin:6px 2px 0 }

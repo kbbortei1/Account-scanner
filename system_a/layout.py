@@ -33,6 +33,7 @@ class Fragment:
     item: str = ""
     qty: int | None = None
     qty_seen: bool = False
+    qty_guess: bool = False      # a bare "10"/"11" taken as "(1)": the quantity may really be 10
     amount_raw: str | None = None
     dash_before_amount: bool = False
 
@@ -72,12 +73,15 @@ def split_across_columns(tok: Token) -> list[Token]:
     return [tok]
 
 
-_GLUED_DASH_AMOUNT = re.compile(r"([A-Za-z)\]][0-9]?)[-?][ \t]*([0-9]{1,4}(?:[.:,][0-9OoUuWw]{1,2}|00))$")
+_GLUED_DASH_AMOUNT = re.compile(r"([A-Za-z)\]][0-9]?)[-?][ \t]*([0-9]{1,4}(?:[.:\-,][0-9OoUuWw]{1,2}|00|[OoUu]{1,2}|[wWmn]0?)|[0-9]{3,4})$")
+
+
+_GLUED_WORD_AMOUNT = re.compile(r"(?<=[A-Za-z]{3})(?=[0-9]{1,4}[.:,\-][0-9OoUuWw]{1,2}$)")
 
 
 def _ascii(text: str) -> str:
-    """Full-width brackets made normal, other non-ASCII marks ("·") made "?"; same length."""
-    return "".join(c if ord(c) < 128 else "?" for c in text.replace("（", "(").replace("）", ")"))
+    """Full-width brackets made normal, raised dots made periods, other non-ASCII marks made "?"; same length."""
+    return "".join(c if ord(c) < 128 else "?" for c in text.replace("·", ".").replace("（", "(").replace("）", ")"))
 
 
 def parse_fragment(tok: Token) -> Fragment:
@@ -85,6 +89,9 @@ def parse_fragment(tok: Token) -> Fragment:
     text = _ascii(tok.text.replace("（", "(").replace("）", ")").strip())
     # "Rubber(2)-4.00", "Biscuits(1)—1.00": an amount joined to the name by a dash, no space
     text = _GLUED_DASH_AMOUNT.sub(r"\1 -\2", text)
+    text = re.sub(r"([)\]}])(?=\d)", r"\1 ", text)
+    # a word run into the amount: "Propa Coil10.00" is "Propa Coil" and 10.00, not 1110
+    text = _GLUED_WORD_AMOUNT.sub(" ", text)
     frag = Fragment(tok)
     words = text.split()
 
@@ -131,7 +138,10 @@ def parse_fragment(tok: Token) -> Fragment:
             if w.isdigit():
                 frag.qty_seen = True
                 frag.qty = int(w[0]) if len(w) == 2 and w[1] in "01" else int(w)
+                frag.qty_guess = len(w) == 2 and w[1] in "01"
                 rest = rest[: tail.start()]
+    if frag.amount_raw and re.search(r"[a-zA-Z]|^[0-9]{3,}00$", frag.amount_raw):
+        frag.dash_before_amount = False  # keep guessed digits subject to review
     frag.item = re.sub(r"[\s\-–(]+$", "", rest).strip()
     return frag
 
@@ -150,6 +160,7 @@ class Line:
     special: str | None = None   # e.g. "cash_at_hand"
     orphan: bool = False          # amount with no item name next to it
     amount_quad: list | None = None   # where the amount is in the photo (for a second reading)
+    qty_guess: bool = False           # quantity taken as 1 from a bare "10"/"11" (may be 10)
     look_quad: list | None = None     # no amount found: where it should be, to look again
 
     @property
@@ -197,7 +208,7 @@ class _Geometry:
         return t.cy + math.tan(ang) * (x_ref - t.cx)
 
 
-_DATE_SHAPE = re.compile(r"\d{1,2}\s*[/.\-]\s*\d{1,2}\s*[/.\-]\s*\d{2,4}")
+_DATE_SHAPE = re.compile(r"^\s*(?:[A-Za-z]+\s+)?\d{1,2}\s*([/.\-])\s*\d{1,2}\s*\1\s*\d{2,4}\s*$")
 
 
 def build_layout(tokens: list[Token], width: int, height: int) -> PageLayout:
@@ -213,7 +224,9 @@ def build_layout(tokens: list[Token], width: int, height: int) -> PageLayout:
         digits = sum(c.isdigit() for c in t.text)
         # "18/12/26", or a date with a weekday in front ("Wed 16/12/26")
         mostly_digits = digits / max(1, len(t.text.replace(" ", ""))) > 0.7
-        if t.y0 < 0.12 * height and digits >= 5 and (mostly_digits or _DATE_SHAPE.search(t.text)):
+        if (t.y0 < 0.12 * height and digits >= 4 and
+                (_DATE_SHAPE.search(t.text) or (digits >= 5 and
+                 (re.search(r"\d\s*/\s*\d", t.text) or (mostly_digits and not _MONEY_RAW.search(t.text)))))):
             date_texts.append(t.text)
         else:
             rest.append(t)
@@ -258,7 +271,7 @@ def build_layout(tokens: list[Token], width: int, height: int) -> PageLayout:
     for f in items:
         if id(f) in used:
             continue
-        line = {"frags": [f], "item": f.item, "qty": f.qty, "amount_raw": f.amount_raw,
+        line = {"frags": [f], "item": f.item, "qty": f.qty, "qty_guess": f.qty_guess, "amount_raw": f.amount_raw,
                 "dash": f.dash_before_amount, "amount_token": f.token if f.amount_raw else None}
         used.add(id(f))
         cur = f
@@ -278,7 +291,8 @@ def build_layout(tokens: list[Token], width: int, height: int) -> PageLayout:
             used.add(id(nxt))
             line["frags"].append(nxt)
             line["item"] = f"{line['item']} {nxt.item}".strip()
-            line["qty"] = nxt.qty if nxt.qty is not None else line["qty"]
+            if nxt.qty is not None:
+                line["qty"], line["qty_guess"] = nxt.qty, nxt.qty_guess
             if nxt.amount_raw:
                 line["amount_raw"], line["dash"], line["amount_token"] = nxt.amount_raw, nxt.dash_before_amount, nxt.token
             cur = nxt
@@ -320,9 +334,15 @@ def build_layout(tokens: list[Token], width: int, height: int) -> PageLayout:
         taken_amounts.add(ai)
         a = amounts[ai]
         line = merged[li]
+        if line["amount_raw"] is not None and line["qty"] is None:
+            # the weak number was the quantity: "Milk 11" + "41.00" is (1) and 41.00
+            w = re.sub(r"\D", "", line["amount_raw"])
+            if w:
+                line["qty"] = int(w[0]) if len(w) == 2 and w[1] in "01" else int(w)
+                line["qty_guess"] = len(w) == 2 and w[1] in "01"
         line["amount_raw"], line["dash"], line["amount_token"] = a.amount_raw, a.dash_before_amount, a.token
         if a.qty is not None and line["qty"] is None:
-            line["qty"] = a.qty
+            line["qty"], line["qty_guess"] = a.qty, a.qty_guess
 
     # --- the amount at the end of the row is the line's total. The book always writes
     # what the customer paid last ("Bread (2) 6.00 ... 12.00" is 12.00): nothing is multiplied.
@@ -368,6 +388,7 @@ def build_layout(tokens: list[Token], width: int, height: int) -> PageLayout:
             digits = re.sub(r"\D", "", a.amount_raw or "")
             if line["qty"] is None and digits and 0 < int(digits) <= 20:
                 line["qty"] = 1 if digits == "10" else int(digits)   # "(1)" is often read as "10"
+                line["qty_guess"] = digits == "10"
             break
 
     # --- attach stray quantity fragments "(1)" sitting between a name and its amount
@@ -386,7 +407,7 @@ def build_layout(tokens: list[Token], width: int, height: int) -> PageLayout:
                 best, best_cost = line, cost
         if best is not None:
             if best["qty"] is None:
-                best["qty"] = q.qty
+                best["qty"], best["qty_guess"] = q.qty, q.qty_guess
             best["frags"].append(q)
         else:
             ignored.append(q.token)
@@ -409,7 +430,10 @@ def build_layout(tokens: list[Token], width: int, height: int) -> PageLayout:
         for key, tag in _SPECIAL_LINES.items():
             if key in low or (key == "cash at hand" and low.startswith("cash at")):
                 special = tag
+        if re.fullmatch(r"b\s*/\s*f", name, re.I):
+            special = "brought_forward"
         ln = Line(name, line["qty"], line["amount_raw"], line["dash"], toks, amount_tok, special=special)
+        ln.qty_guess = line["qty_guess"]
         if ln.amount_raw is not None:
             ln.amount_quad = _amount_quad(ln)
         elif not special:
@@ -430,7 +454,7 @@ def build_layout(tokens: list[Token], width: int, height: int) -> PageLayout:
     return PageLayout(lines, date_texts, ignored, math.degrees(geo.global_angle))
 
 
-_MONEY_RAW = re.compile(r"(?:[.:\-·,]\s*[0-9OoUuWw]{1,2}|00|[0-9][wWmn])\s*$")
+_MONEY_RAW = re.compile(r"(?:[.:\-·,]\s*[0-9OoUuWw]{1,2}|00|[0-9](?:[wWmn]0?|[OoUu]{1,2})|^[0-9]{3,4})\s*$")
 _SQUIGGLE_TAIL = re.compile(r"\s([uUwWmMnNoO0]{1,3})$")
 
 
@@ -448,7 +472,7 @@ def _amount_quad(line: Line):
     if t is not None and _ascii(t.text).strip().lstrip("-?") == raw:
         return _quad_list(t.quad)
     for tok in ([t] if t is not None else []) + line.tokens[::-1]:
-        i = _ascii(tok.text).rfind(raw)       # the parser saw "7·00" as "7?00"
+        i = _ascii(tok.text).rfind(raw)       # match the parser’s normalisation
         if i >= 0:
             # one character of margin each side: handwriting is not evenly spaced,
             # and a cut-off first digit ("10.00" seen as "0.00") is worse than a stray mark

@@ -42,6 +42,40 @@ def tokens_for(photo: Path, fresh: bool) -> tuple[list[Token], int, int]:
     return toks, w, h
 
 
+def match_lines(truth: list[dict], preds: list) -> tuple[list[tuple[dict, object]], set[int]]:
+    """Pair book lines with read lines, column by column, keeping page order (a global alignment):
+    two lines with the same name are never swapped because a line in between was missed."""
+    rows: dict[int, tuple] = {}
+    used: set[int] = set()
+    for col in sorted({t["column"] for t in truth}):
+        T = sorted([(k, t) for k, t in enumerate(truth) if t["column"] == col], key=lambda x: int(x[1]["row"]))
+        P = sorted([(i, p) for i, p in enumerate(preds) if str(p.column) == col], key=lambda x: x[1].row)
+        n, m, gap = len(T), len(P), 0.2
+        D = [[0.0] * (m + 1) for _ in range(n + 1)]
+        B = [[""] * (m + 1) for _ in range(n + 1)]
+        for i in range(1, n + 1):
+            D[i][0], B[i][0] = -gap * i, "u"
+        for j in range(1, m + 1):
+            D[0][j], B[0][j] = -gap * j, "l"
+        for i in range(1, n + 1):
+            for j in range(1, m + 1):
+                s = SequenceMatcher(None, item_key(T[i - 1][1]["item"]), item_key(P[j - 1][1].item)).ratio()
+                # equal scores: the pairing whose rows are closest (never the amounts: that would
+                # flatter the accuracy)
+                s -= 0.001 * abs(int(T[i - 1][1]["row"]) - P[j - 1][1].row)
+                D[i][j], B[i][j] = max((D[i - 1][j - 1] + (s if s >= 0.45 else -1.0), "d"),
+                                       (D[i - 1][j] - gap, "u"), (D[i][j - 1] - gap, "l"))
+        i, j = n, m
+        while i or j:
+            if B[i][j] == "d":
+                rows[T[i - 1][0]] = (T[i - 1][1], P[j - 1][1]); used.add(P[j - 1][0]); i -= 1; j -= 1
+            elif B[i][j] == "u":
+                rows[T[i - 1][0]] = (T[i - 1][1], None); i -= 1
+            else:
+                j -= 1
+    return [rows[k] for k in range(len(truth))], used
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("photo", type=Path)
@@ -69,23 +103,7 @@ def main() -> None:
     truth = list(csv.DictReader(a.truth.open(encoding="utf-8")))
 
     preds = list(res.entries)
-    used: set[int] = set()
-    rows = []
-    for t in truth:
-        tk = item_key(t["item"])
-        best, best_s = None, 0.0
-        for i, p in enumerate(preds):
-            if i in used or str(p.column) != t["column"]:
-                continue
-            s = SequenceMatcher(None, tk, item_key(p.item)).ratio()
-            s -= 0.03 * abs(p.row - int(t["row"]))
-            if s > best_s:
-                best, best_s = i, s
-        if best is not None and best_s >= 0.45:
-            used.add(best)
-            rows.append((t, preds[best]))
-        else:
-            rows.append((t, None))
+    rows, used = match_lines(truth, preds)
 
     true_amt = lambda t: int(float(t["amount"]))
     matched = [(t, p) for t, p in rows if p is not None]

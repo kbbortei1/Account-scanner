@@ -95,8 +95,11 @@ def _second_value(second) -> tuple[int | None, float]:
     return (r.best.value if r.best else None), conf
 
 
-def _choose(line: Line, book: PriceBook | None, second=None) -> tuple[int | None, list[dict], str, list[str], float]:
-    """Pick the amount of one line. second = (text, confidence) from the amount reader, or None."""
+def _choose(line: Line, book: PriceBook | None, second=None, own: tuple[str, float] | None = None,
+            saved: PriceBook | None = None) -> tuple[int | None, list[dict], str, list[str], float]:
+    """Pick the amount of one line. second = (text, confidence) from the amount reader, or None.
+    book = this page's prices; own = what this line itself taught it (left out when checking it);
+    saved = prices from saved pages."""
     sval, sconf = _second_value(second)
     if not line.amount_raw:
         if sval and second and _money_shaped(second[0]) and sconf >= LOOK_MIN:
@@ -119,10 +122,19 @@ def _choose(line: Line, book: PriceBook | None, second=None) -> tuple[int | None
 
     qty = line.qty or 1
     expected = None
-    if book is not None and line.item:
-        unit = book.unit_price(line.item)
+    if line.item:
+        # what the owner confirmed on saved pages comes first, whatever this page says;
+        # then the other lines of this page (never this line itself). A quantity of 10 or
+        # more is mostly a misread "(1)" ("11"), so this page's price is not used for it.
+        unit = saved.unit_price(line.item) if saved is not None else None
         if unit:
             expected = round(unit * qty)
+        elif book is not None and qty < 10:
+            unit = book.unit_price(line.item, own)
+            if unit:
+                expected = round(unit * qty)
+    if expected is not None and expected < 1:
+        expected = None            # never "usually 0.00"
 
     scored = []
     for c in cands:
@@ -139,7 +151,10 @@ def _choose(line: Line, book: PriceBook | None, second=None) -> tuple[int | None
     first_value = scored[0][1].value
     if sval is not None and sval != first_value:
         known = next((x for x in scored if x[1].value == sval), None)
-        if not (sconf >= DIFFER_MIN if known else sconf >= DIFFER_SURE and _STRICT_MONEY.fullmatch(second[0])):
+        # (when the first reading is an unusual price and the amount reader's a normal one,
+        # "158" against 15.00, the amount reader counts as if it were one of the readings)
+        normal = first_value / qty > MAX_UNIT_PRICE and MIN_UNIT_PRICE <= sval / qty <= MAX_UNIT_PRICE
+        if not (sconf >= DIFFER_MIN if (known or normal) else sconf >= DIFFER_SURE and _STRICT_MONEY.fullmatch(second[0])):
             sval = None
     if sval is not None and sval != first_value:
         # the readers differ: the amount reader's value is always offered, and goes
@@ -148,12 +163,25 @@ def _choose(line: Line, book: PriceBook | None, second=None) -> tuple[int | None
         if known is None:
             known = (0.0, AmountCandidate(sval, 0.0, "second reading"))
             scored.append(known)
-        if sconf >= LEAD_MIN and known[1].prior >= LEAD_PRIOR:
+        unusual_first = first_value / qty > MAX_UNIT_PRICE and MIN_UNIT_PRICE <= sval / qty <= MAX_UNIT_PRICE
+        if (sconf >= LEAD_MIN and known[1].prior >= LEAD_PRIOR) or unusual_first:
+            # (an unusual price, "341.00" for 2 Wheat B/S, against the amount reader's normal
+            # 34.00: the normal one is shown first; the line is to check either way)
             scored.remove(known)
             scored.insert(0, (scored[0][0] * 1.01 + 1e-6, known[1]))
     if expected is not None and expected not in {c.value for _, c in scored}:
         # ...but never replaces what is written: it is only offered as a choice
         scored.append((0.0, AmountCandidate(expected, 0.0, "usual price for this item")))
+    written = max(cands, key=lambda c: c.prior)      # what is written, before any context
+    unusual_written = None
+    if (expected is not None and scored[0][1].value != expected
+            and scored[0][1].value / qty > MAX_UNIT_PRICE and MIN_UNIT_PRICE <= expected / qty <= MAX_UNIT_PRICE):
+        # "341.00" for 2 Wheat B/S (170.00 each) when 2 usually cost 34.00: the usual price is
+        # shown first, so the total is not thrown far off; the line is to check either way
+        unusual_written = scored[0][1].value
+        usual = next(x for x in scored if x[1].value == expected)
+        scored.remove(usual)
+        scored.insert(0, (scored[0][0] * 1.01 + 1e-6, usual[1]))
     best_s, best = scored[0]
     second_s = scored[1][0] if len(scored) > 1 else 0.0
     confidence = best_s / (best_s + second_s) if best_s else 0.0
@@ -182,6 +210,15 @@ def _choose(line: Line, book: PriceBook | None, second=None) -> tuple[int | None
     if sval is not None and sval != first_value:
         status = "check"
         reasons.append(f"two readings differ: {first_value}.00 or {sval}.00")
+    if best.value != written.value and written.value / qty > MAX_UNIT_PRICE:
+        # an unusual written price gave way to a normal one (the usual price, or the amount
+        # reader's): never silently: "7100" may really be 71.00
+        status = "check"
+        reasons.append(f"written like {written.value}.00, an unusual price"
+                       + (f": usually {expected}.00" if expected is not None and best.value == expected else ""))
+    if qty >= 10:
+        status = "check"   # a big quantity is big money, and often a misread "(1)"
+        reasons.append(f"large quantity ({qty}): please check")
     if status == "ok" and best.reason != "read as written" and expected != best.value:
         reasons.append(best.reason)
 
@@ -196,6 +233,10 @@ def _choose(line: Line, book: PriceBook | None, second=None) -> tuple[int | None
         other = next(c for c in ordered if c.value == sval)
         ordered.remove(other)
         ordered.insert(min(len(ordered), 2 if expected is not None and expected != best.value else 1), other)
+    if written.value not in {c.value for c in ordered[:4]}:
+        w = next(c for c in ordered if c.value == written.value)
+        ordered.remove(w)
+        ordered.insert(1, w)             # what is written is always one of the choices
     alts = [{"amount": c.value, "reason": c.reason} for c in ordered[:4]]
     return best.value, alts, status, reasons, round(confidence, 2)
 
@@ -221,22 +262,23 @@ def analyse(tokens: list[Token], width: int, height: int, *, taken_at: datetime 
         if len(spots) == len(second):
             seconds = {id(l): r for l, r in zip(spots, second) if r}
 
-    # Pass 1: lines written cleanly ("12.00", good OCR) teach us this page's prices.
+    # Pass 1: lines written cleanly ("12.00", good OCR) teach us this page's prices. Not the
+    # amount reader's readings: two lines misread the same way would vouch for each other.
     page_book = PriceBook(None)
+    taught: dict[int, tuple[str, float] | None] = {}
     for l in lines:
         if l.item and l.amount_raw and not l.orphan and not l.special:
             r = parse_amount(l.amount_raw)
-            if r.clean_format and l.ocr_score >= 0.9 and r.best:
-                page_book.add(l.item, r.best.value / (l.qty or 1))
-    if book is not None:
-        for k, rec in book.items.items():
-            for p in rec["prices"]:
-                page_book.add(rec["name"], p)
+            # ...and whose quantity is sure (not a big one, not a bare "10" taken as 1). (A line
+            # the amount reader reads differently still teaches: on the owner's page, "Kalyppo
+            # 5.00" read 6.00 by it was right, and caught "Kalyppo (2) 6.00".)
+            if r.clean_format and l.ocr_score >= 0.9 and r.best and not l.qty_guess and (l.qty or 1) < 10:
+                taught[id(l)] = page_book.add(l.item, r.best.value / (l.qty or 1))
 
     entries: list[Entry] = []
     specials: list[Entry] = []
     for l in sorted(lines, key=lambda l: (l.column, l.row)):
-        amount, alts, status, reasons, conf = _choose(l, page_book, seconds.get(id(l)))
+        amount, alts, status, reasons, conf = _choose(l, page_book, seconds.get(id(l)), taught.get(id(l)), book)
         if l.orphan:
             status = "check"
             reasons = ["amount with no item name next to it"] + reasons

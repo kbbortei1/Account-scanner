@@ -3,6 +3,7 @@
 // book live in this browser's storage. Nothing is uploaded anywhere.
 import { createOCR, cropAmount, pixelsOf } from "./ocr.js";
 import { analyse, readingSpots, PriceBook } from "./engine.js";
+import { mergeResults } from "./fusion.js";
 import { wholeAmount, dayCSV } from "./format.js";
 
 const $ = (s) => document.querySelector(s);
@@ -74,7 +75,22 @@ function serial(task) {
 }
 const deleteScan = (id) => idb(["scans", "pages"], "readwrite", (tx) => { tx.objectStore("pages").delete(id); return tx.objectStore("scans").delete(id); });
 
-const priceBook = () => PriceBook.fromJSON(store.get("pricebook", {}));
+// Usual prices, rebuilt from the saved pages every time (so a page corrected after saving
+// teaches its corrected amounts, and nothing stale is kept). Oldest first: the newest 30 count.
+// except: a page being double-checked, which must not vouch for its own readings.
+async function priceBook(except = null) {
+  const book = new PriceBook();
+  let scans = [];
+  try { scans = await allScans(); } catch { return book; }
+  const when = (s) => s.created || "";   // when the page was read: re-saving does not reorder
+  for (const s of scans.filter((x) => x.confirmed && x.id !== except).sort((x, y) => (when(x) < when(y) ? -1 : when(x) > when(y) ? 1 : 0))) {
+    for (const e of s.result.entries) {
+      if (["ok", "corrected", "added"].includes(e.status) && e.amount && e.item && e.item !== "?") book.add(e.item, e.amount / (e.qty || 1));
+    }
+  }
+  return book;
+}
+store.del("pricebook");                       // the old running list: replaced by the above
 
 // ---- screens. The Android back button goes back one screen; screens that only
 // make sense once (reading, saved) replace their entry instead of adding one.
@@ -200,12 +216,17 @@ async function openDay(day, how = "push") {
 $("#scanBtn").addEventListener("click", (e) => {
   if (!store.get("seenIntro")) { e.preventDefault(); show("intro"); }
 });
-for (const id of ["#cameraInput", "#galleryInput", "#introCameraInput"]) {
+// secondFor: the page a second photo is for (double-check), or null for a new page
+let secondFor = null;
+for (const id of ["#cameraInput", "#galleryInput", "#introCameraInput", "#secondInput"]) {
   $(id).addEventListener("change", (e) => {
     store.set("seenIntro", true);
     const file = e.target.files[0];
     e.target.value = "";
-    if (file) reviewPhoto(file);
+    if (!file) return;
+    if (id === "#secondInput") { if (!scan) return; secondFor = scan.id; }
+    else if (!(id === "#cameraInput" && current() === "review" && secondFor)) secondFor = null;   // Retake keeps the mode
+    reviewPhoto(file);
   });
 }
 
@@ -217,6 +238,7 @@ async function reviewPhoto(file) {
   pending = file; pendingQuality = null; pendingPage = null; pendingFailed = false;
   // the intro (first run) is replaced too: Back from here goes to the start
   show("review", ["review", "intro"].includes(current()) ? "replace" : "push");
+  $("#reviewTitle").textContent = secondFor ? "Second photo of the same page" : "Check the photo";
   $("#checks").innerHTML = "<li class='muted'>Checking…</li>";
   warmUp().catch(() => {});                   // start loading the reader in the background
   try {
@@ -280,7 +302,8 @@ $("#retakeBtn").addEventListener("click", () => $("#cameraInput").click());
 $("#usePhotoBtn").addEventListener("click", () => {
   if (!pending) { show("start", "replace"); return; }
   if (!pendingPage) { toast(pendingFailed ? "This photo could not be opened. Take it again." : "Still opening the photo…"); return; }
-  readPhoto(pending, pendingQuality, pendingPage);
+  readPhoto(pending, pendingQuality, pendingPage, secondFor);
+  secondFor = null;
 });
 
 // ---- The reader (loaded once, then kept)
@@ -339,6 +362,7 @@ showModelNote();
 
 const EXPORT_MAX = 3000;
 const LOCAL = ["localhost", "127.0.0.1"].includes(location.hostname);   // developer test hooks only run here
+if (LOCAL) window.__priceBook = async () => JSON.stringify((await priceBook()).toJSON());   // test hook
 const blobToDataURL = (b) => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => no(r.error); r.readAsDataURL(b); });
 $("#exportBtn").addEventListener("click", async () => {
   const btn = $("#exportBtn");
@@ -402,7 +426,7 @@ function setStage(stage) {
 let shown = 0;
 function bump(p) { shown = Math.max(shown, p); $("#progressBar").style.width = Math.round(shown * 100) + "%"; }
 
-async function readPhoto(file, q, page) {
+async function readPhoto(file, q, page, into = null) {
   if (busy) { show("reading", "replace"); return; }
   busy = true;
   releasePage();
@@ -431,11 +455,36 @@ async function readPhoto(file, q, page) {
       try { second = await ocr.readAmounts(page, readingSpots(res.tokens, res.width, res.height)); }
       catch (e) { console.warn("amount reader failed; using the first reading only", e); }
     }
-    const result = analyse(res.tokens, res.width, res.height, { takenAt, book: priceBook(), second });
+    const result = analyse(res.tokens, res.width, res.height, { takenAt, book: await priceBook(into), second });
     if (LOCAL) window.__lastRead = { tokens: res.tokens, width: res.width, height: res.height, second };   // for the test hook
     result.warnings = [...qualityWarnings(q), ...result.warnings];
     result.stats.ocr_seconds = Math.round((performance.now() - t0) / 100) / 10;
     result.stats.backend = ocr.backend;
+
+    if (into) {
+      // a second photo of a page already read: merge the two readings into that page
+      let merged = null;
+      await serial(async () => {
+        const s = await getScan(into);
+        if (!s) return;
+        s.result = mergeResults(s.result, result);
+        await updateScan(s);
+        merged = s;
+        // the page open on screen is now this one, so a later edit saves the merged page
+        // (not the copy from before the merge)
+        if (scan?.id === into) { scan = s; if (current() === "results") render(); }
+      });
+      if (merged) {
+        bump(1);
+        busy = false;
+        const n = merged.result.stats;
+        toast(`Double-checked: ${n.differ} line${n.differ === 1 ? "" : "s"} read differently${n.only_second ? `, ${n.only_second} new` : ""}${n.only_first ? `, ${n.only_first} not in the new photo` : ""}.`, 4000);
+        // back to that page's results (the screen this photo was taken from), now merged
+        if (current() === "reading") history.back();
+        return;
+      }
+      // the page was deleted meanwhile: keep this reading as a page of its own
+    }
 
     const id = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14) + "-" + Math.random().toString(36).slice(2, 6);
     const blob = await toJpeg(page, 0.88);
@@ -519,6 +568,7 @@ function render() {
   $("#checkList").hidden = tab !== "check"; $("#allList").hidden = tab !== "all";
   $("#warnings").innerHTML = (r.warnings || []).map((w) => `<div class="warn">${esc(w.message)}</div>`).join("");
   $("#saveBtn").textContent = scan.confirmed ? "Save changes" : "Confirm & save";
+  $("#secondLabel").textContent = (r.stats.photos || 1) > 1 ? "Add another photo of this page" : "Double-check with a second photo";
   renderCheck(); renderAll(); updateCash(); fillCrops();
 }
 
@@ -714,8 +764,7 @@ $("#saveBtn").addEventListener("click", async () => {
   if (n && !confirm(`${n} line${n > 1 ? "s" : ""} not checked yet. Save anyway?`)) { tab = "check"; render(); return; }
   saving = true; $("#saveBtn").disabled = true;
   const s = scan, gen = navGen;
-  // a page teaches the price book once, and only after it is safely stored
-  const learn = !(s.learned ?? s.confirmed);
+  // (usual prices are rebuilt from saved pages when the next photo is read)
   const was = { confirmed: s.confirmed, confirmed_at: s.confirmed_at, learned: s.learned };
   s.confirmed = true; s.confirmed_at = new Date().toISOString(); s.learned = true;
   try {
@@ -725,13 +774,6 @@ $("#saveBtn").addEventListener("click", async () => {
     toast("Not saved: " + err.message, 4000);
     saving = false; $("#saveBtn").disabled = false;
     return;
-  }
-  if (learn) {
-    const book = priceBook();
-    for (const e of s.result.entries) {
-      if (["ok", "corrected", "added"].includes(e.status) && e.amount && e.item && e.item !== "?") book.add(e.item, e.amount / (e.qty || 1));
-    }
-    store.set("pricebook", book.toJSON());     // best-effort: only a hint for later pages
   }
   if (store.get("openScan") === s.id) store.del("openScan");
   saving = false; $("#saveBtn").disabled = false;

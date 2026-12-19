@@ -224,7 +224,8 @@ export const CONFUSABLE = { 1: "7", 7: "1", 5: "6", 6: "5", 3: "8", 8: "3", 4: "
 function normalise(raw) {
   const out = [];
   let guessed = false;
-  for (const ch of pyStrip(raw)) {
+  const text = pyStrip(raw).replace(/(?<=\p{Nd})[wWmn]0$/u, "o0").replace(/(?<=[1-9])[uU]$/, "uu");
+  for (const ch of text) {
     if (isDigit(ch)) out.push(ch);
     else if (SEPARATORS.has(ch)) out.push(".");
     else if (has(DOUBLE_ZERO, ch)) { out.push(DOUBLE_ZERO[ch]); guessed = true; }
@@ -239,6 +240,7 @@ function normalise(raw) {
 export function looksLikeAmount(text) {
   const t = pyStrip(text);
   if (!t || t.startsWith("(")) return false;
+  if (/^\p{Nd}+[OoUu]{2}$/u.test(t)) return true;
   const realDigits = countIf(t, isDigit);
   if (realDigits === 0) return false;   // "uw" alone is too ambiguous; it needs a real digit like "4W"
   const mapped = countIf(t, (c) => isDigit(c) || SEPARATORS.has(c) || has(DOUBLE_ZERO, c) || has(DIGIT_LOOKALIKE, c));
@@ -306,6 +308,9 @@ export function parseAmount(raw) {
   }
 
   // a squiggle read as "w"/"n" may be one 0, not two ("30n0" = 30.00)
+  if (/^\p{Nd}+0[uU]$/u.test(pyStrip(raw))) {
+    add(pyInt(pyStrip(raw).slice(0, -1)), 0.75, "last mark may stand for both zeros");
+  }
   if (chars(raw).some((ch) => has(DOUBLE_ZERO, ch))) {
     const single = chars(raw).map((ch) => (has(DOUBLE_ZERO, ch) ? "0" : ch)).join("");
     for (const c of parseAmount(single).candidates) add(c.value, 0.7 * c.prior, "squiggle read as one 0");
@@ -438,11 +443,19 @@ export function findDate(texts, takenAt = null) {
 
 // ---------------------------------------------------------------- price book
 
+/** "Bigoo Cola (1)" -> "bigoocola"; "Toothbrush (kids)" -> "toothbrush(kids)": words in
+ *  brackets name a different product (a quantity or a misread "(l)" is dropped). */
 export function itemKey(name) {
   let s = name.toLowerCase();
+  const qual = [...s.matchAll(/\(([^)]*)\)/g)].map((m) => m[1]).join(" ").replace(/[^a-z]+/g, "");
   s = s.replace(/\([^\n]*?\)|\p{Nd}/gu, " ");
   s = s.replace(/[^a-z]+/g, "");
-  return s;
+  return s + (cpLen(qual) >= 3 ? `(${qual})` : "");
+}
+
+function splitKey(key) {
+  const i = key.indexOf("(");
+  return i < 0 ? [key, ""] : [key.slice(0, i), key.slice(i + 1).replace(/\)+$/, "")];
 }
 
 /** Unit prices (whole cedis) per item. Keep it with toJSON() / PriceBook.fromJSON(). */
@@ -453,22 +466,29 @@ export class PriceBook {
 
   match(name) {
     const key = itemKey(name);
-    if (cpLen(key) < 3) return null;
+    const [base, qual] = splitKey(key);
+    if (cpLen(base) < 3) return null;
     if (this.items.has(key)) return key;
-    let best = null, bestScore = -Infinity;
+    // names alike, and the same product kind: "Toothbrush (kids)" never matches "Toothbrush"
+    let best = null, bestScore = -1;
     for (const k of this.items.keys()) {
-      const s = similar(k, key);
-      if (best === null || s > bestScore) { best = k; bestScore = s; }
+      const [kb, kq] = splitKey(k);
+      if (!!kq !== !!qual || (qual && similar(kq, qual) < 0.8)) continue;
+      const s = similar(kb, base);
+      if (s > bestScore) { best = k; bestScore = s; }
     }
-    if (best && similar(best, key) >= 0.8) return best;
-    return null;
+    return best !== null && bestScore >= 0.8 ? best : null;
   }
 
-  unitPrice(name) {
+  /** drop = [key, price] that add() returned for this line itself: a line is checked
+   *  against the other lines, never against its own reading. */
+  unitPrice(name, drop = null) {
     const k = this.match(name);
     if (!k) return null;
     const prices = new Map();
     for (const p of this.items.get(k).prices) prices.set(p, (prices.get(p) || 0) + 1);
+    if (drop && drop[0] === k && (prices.get(drop[1]) || 0) > 0) prices.set(drop[1], prices.get(drop[1]) - 1);
+    for (const [p, c] of [...prices]) if (c <= 0) prices.delete(p);
     if (!prices.size) return null;
     let price = null, n = 0;
     for (const [p, c] of prices) if (c > n) { price = p; n = c; }   // first seen wins ties
@@ -479,12 +499,14 @@ export class PriceBook {
     return n / total >= 0.75 ? price : null;
   }
 
+  /** Returns [key, price] as stored, for unitPrice(name, drop). */
   add(name, unitPrice) {
     const k = this.match(name) || itemKey(name);
-    if (cpLen(k) < 3) return;
+    if (cpLen(splitKey(k)[0]) < 3) return null;
     if (!this.items.has(k)) this.items.set(k, { name, prices: [] });
     const rec = this.items.get(k);
     rec.prices = [...rec.prices, pyRoundN(unitPrice, 2)].slice(-30);
+    return [k, pyRoundN(unitPrice, 2)];
   }
 
   toJSON() {
@@ -533,6 +555,7 @@ class Fragment {
     this.item = "";
     this.qty = null;
     this.qtySeen = false;
+    this.qtyGuess = false;       // a bare "10"/"11" taken as "(1)": the quantity may really be 10
     this.amountRaw = null;
     this.dashBeforeAmount = false;
   }
@@ -573,13 +596,16 @@ export function splitAcrossColumns(tokIn) {
   return [tok];
 }
 
-const GLUED_DASH_AMOUNT = /([A-Za-z)\]][0-9]?)[-?][ \t]*([0-9]{1,4}(?:[.:,][0-9OoUuWw]{1,2}|00))$/;
+const GLUED_WORD_AMOUNT = /(?<=[A-Za-z]{3})(?=[0-9]{1,4}[.:,\-][0-9OoUuWw]{1,2}$)/;
+const GLUED_DASH_AMOUNT = /([A-Za-z)\]][0-9]?)[-?][ \t]*([0-9]{1,4}(?:[.:\-,][0-9OoUuWw]{1,2}|00|[OoUu]{1,2}|[wWmn]0?)|[0-9]{3,4})$/;
 
 function parseFragmentRaw(tok) {
   let text = pyStrip(tok.text.replaceAll("（", "(").replaceAll("）", ")"));
-  text = chars(text).map((c) => (c.codePointAt(0) < 128 ? c : "?")).join("");
+  text = asciiOf(text);
   // "Rubber(2)-4.00", "Biscuits(1)—1.00": an amount joined to the name by a dash, no space
-  text = text.replace(GLUED_DASH_AMOUNT, "$1 -$2");
+  text = text.replace(GLUED_DASH_AMOUNT, "$1 -$2").replace(/([)\]}])(?=\p{Nd})/gu, "$1 ");
+  // a word run into the amount: "Propa Coil10.00" is "Propa Coil" and 10.00, not 1110
+  text = text.replace(GLUED_WORD_AMOUNT, " ");
   const frag = new Fragment(tok);
   let words = pySplit(text);
 
@@ -625,10 +651,12 @@ function parseFragmentRaw(tok) {
       if (isAsciiDigits(w)) {
         frag.qtySeen = true;
         frag.qty = w.length === 2 && "01".includes(w[1]) ? Number(w[0]) : Number(w);
+        frag.qtyGuess = w.length === 2 && "01".includes(w[1]);
         rest = rest.slice(0, tail.index);
       }
     }
   }
+  if (/[a-zA-Z]|^[0-9]{3,}00$/.test(frag.amountRaw || "")) frag.dashBeforeAmount = false;
   frag.item = pyStrip(rest.replace(ITEM_TAIL, ""));
   return frag;
 }
@@ -656,6 +684,7 @@ export class Line {
     this.amountQuad = null;
     this.lookQuad = null;
     this.orphan = orphan;       // amount with no item name next to it
+    this.qtyGuess = false;      // quantity taken as 1 from a bare "10"/"11" (may be 10)
   }
   get bbox() {
     const toks = this.amountToken ? [...this.tokens, this.amountToken] : this.tokens;
@@ -694,15 +723,15 @@ class Geometry {
 }
 
 const SQUIGGLE_TAIL = / ([uUwWmMnNoO0]{1,3})$/;  // whitespace already collapsed
-const MONEY_RAW = new RegExp(`(?:[.:\\-·,][${WS}]*[0-9OoUuWw]{1,2}|00|[0-9][wWmn])[${WS}]*$`);
+const MONEY_RAW = new RegExp(`(?:[.:\\-·,][${WS}]*[0-9OoUuWw]{1,2}|00|[0-9](?:[wWmn]0?|[OoUu]{1,2})|^[0-9]{3,4})[${WS}]*$`);
 const isMoney = (raw) => MONEY_RAW.test(raw || "");
 
 function quadList(q) {
   return q.map(([x, y]) => [pyRoundN(x, 1), pyRoundN(y, 1)]);
 }
 
-// Full-width brackets made normal, other non-ASCII marks ("·") made "?"; one character per code point.
-const asciiOf = (s) => chars(s.replaceAll("（", "(").replaceAll("）", ")")).map((c) => (c.codePointAt(0) < 128 ? c : "?")).join("");
+// Full-width brackets made normal, raised dots made periods, other non-ASCII marks made "?"; one character per code point.
+const asciiOf = (s) => chars(s.replaceAll("·", ".").replaceAll("（", "(").replaceAll("）", ")")).map((c) => (c.codePointAt(0) < 128 ? c : "?")).join("");
 
 function amountQuad(line) {
   const { amountRaw: raw, amountToken: t } = line;
@@ -711,7 +740,7 @@ function amountQuad(line) {
   const tokens = [...line.tokens].reverse();
   if (t) tokens.unshift(t);
   for (const tok of tokens) {
-    const text = asciiOf(tok.text);          // the parser saw "7·00" as "7?00"
+    const text = asciiOf(tok.text);          // match the parser’s normalisation
     const i = text.lastIndexOf(raw);         // all ASCII now: index = character count
     if (i < 0) continue;
     // one character of margin each side: handwriting is not evenly spaced,
@@ -768,7 +797,7 @@ function assignColumns(lines, geo, width) {
 }
 
 /** Lines of the page: {lines, dateTexts, ignored, angleDeg}. */
-const DATE_SHAPE = /\d{1,2}\s*[/.\-]\s*\d{1,2}\s*[/.\-]\s*\d{2,4}/;
+const DATE_SHAPE = /^\s*(?:[A-Za-z]+\s+)?\p{Nd}{1,2}\s*([/.\-])\s*\p{Nd}{1,2}\s*\1\s*\p{Nd}{2,4}\s*$/u;
 
 export function buildLayout(tokensIn, width, height) {
   const tokens = tokensIn.map(Token.from).filter((t) => t.score >= 0.3 && pyStrip(t.text));
@@ -783,7 +812,9 @@ export function buildLayout(tokensIn, width, height) {
     const digits = countIf(t.text, isDigit);
     // "18/12/26", or a date with a weekday in front ("Wed 16/12/26")
     const mostlyDigits = digits / Math.max(1, cpLen(t.text.replaceAll(" ", ""))) > 0.7;
-    if (t.y0 < 0.12 * height && digits >= 5 && (mostlyDigits || DATE_SHAPE.test(t.text))) {
+    if (t.y0 < 0.12 * height && digits >= 4 &&
+        (DATE_SHAPE.test(t.text) || (digits >= 5 &&
+         (/\p{Nd}\s*\/\s*\p{Nd}/u.test(t.text) || (mostlyDigits && !isMoney(t.text)))))) {
       dateTexts.push(t.text);
     } else {
       rest.push(t);
@@ -826,7 +857,7 @@ export function buildLayout(tokensIn, width, height) {
   const used = new Set();
   for (const f of items) {
     if (used.has(f)) continue;
-    const line = { frags: [f], item: f.item, qty: f.qty, amountRaw: f.amountRaw,
+    const line = { frags: [f], item: f.item, qty: f.qty, qtyGuess: f.qtyGuess, amountRaw: f.amountRaw,
       dash: f.dashBeforeAmount, amountToken: f.amountRaw ? f.token : null };
     used.add(f);
     let cur = f;
@@ -844,7 +875,7 @@ export function buildLayout(tokensIn, width, height) {
       used.add(nxt);
       line.frags.push(nxt);
       line.item = pyStrip(`${line.item} ${nxt.item}`);
-      line.qty = nxt.qty !== null ? nxt.qty : line.qty;
+      if (nxt.qty !== null) { line.qty = nxt.qty; line.qtyGuess = nxt.qtyGuess; }
       if (nxt.amountRaw) { line.amountRaw = nxt.amountRaw; line.dash = nxt.dashBeforeAmount; line.amountToken = nxt.token; }
       cur = nxt;
     }
@@ -884,8 +915,16 @@ export function buildLayout(tokensIn, width, height) {
     takenAmounts.add(ai);
     const a = amounts[ai];
     const line = merged[li];
+    if (line.amountRaw !== null && line.qty === null) {
+      // the weak number was the quantity: "Milk 11" + "41.00" is (1) and 41.00
+      const w = line.amountRaw.replace(/\D/g, "");
+      if (w) {
+        line.qty = w.length === 2 && "01".includes(w[1]) ? Number(w[0]) : Number(w);
+        line.qtyGuess = w.length === 2 && "01".includes(w[1]);
+      }
+    }
     line.amountRaw = a.amountRaw; line.dash = a.dashBeforeAmount; line.amountToken = a.token;
-    if (a.qty !== null && line.qty === null) line.qty = a.qty;
+    if (a.qty !== null && line.qty === null) { line.qty = a.qty; line.qtyGuess = a.qtyGuess; }
   }
 
   // --- the amount at the end of the row is the line's total. The book always writes
@@ -924,6 +963,7 @@ export function buildLayout(tokensIn, width, height) {
       const digits = [...(a.amountRaw || "")].filter((c) => ND.test(c)).join("");   // Python \D
       if (line.qty === null && digits && pyInt(digits) > 0 && pyInt(digits) <= 20) {
         line.qty = digits === "10" ? 1 : pyInt(digits);   // "(1)" is often read as "10"
+        line.qtyGuess = digits === "10";
       }
       break;
     }
@@ -942,7 +982,7 @@ export function buildLayout(tokensIn, width, height) {
       if (bestCost === null || cost < bestCost) { best = line; bestCost = cost; }
     }
     if (best !== null) {
-      if (best.qty === null) best.qty = q.qty;
+      if (best.qty === null) { best.qty = q.qty; best.qtyGuess = q.qtyGuess; }
       best.frags.push(q);
     } else {
       ignored.push(q.token);
@@ -968,7 +1008,9 @@ export function buildLayout(tokensIn, width, height) {
     for (const [key, tag] of SPECIAL_LINES) {
       if (low.includes(key) || (key === "cash at hand" && low.startsWith("cash at"))) special = tag;
     }
+    if (/^b\s*\/\s*f$/i.test(name)) special = "brought_forward";
     const ln = new Line(name, line.qty, line.amountRaw, line.dash, toks, amountTok, { special });
+    ln.qtyGuess = line.qtyGuess;
     if (ln.amountRaw !== null) ln.amountQuad = amountQuad(ln);
     else if (!special) ln.lookQuad = lookQuad(ln, lookFrom, geo, edges, width, height);
     lines.push(ln);
@@ -1013,7 +1055,7 @@ function secondValue(second) {
 }
 
 /** Pick the amount for one line: [amount, alternatives, status, reasons, confidence]. */
-export function choose(line, book, second = null) {
+export function choose(line, book, second = null, own = null, saved = null) {
   let [sval, sconf] = secondValue(second);
   if (!line.amountRaw && sval && moneyShaped(second[0]) && sconf >= LOOK_MIN) {
     return [sval, [{ amount: sval, reason: "found by looking again at the line" }], "check",
@@ -1041,10 +1083,18 @@ export function choose(line, book, second = null) {
 
   const qty = line.qty || 1;
   let expected = null;
-  if (book != null && line.item) {
-    const unit = book.unitPrice(line.item);
+  if (line.item) {
+    // what the owner confirmed on saved pages comes first, whatever this page says;
+    // then the other lines of this page (never this line itself). A quantity of 10 or
+    // more is mostly a misread "(1)" ("11"), so this page's price is not used for it.
+    let unit = saved != null ? saved.unitPrice(line.item) : null;
     if (unit) expected = pyRound(unit * qty);
+    else if (book != null && qty < 10) {
+      unit = book.unitPrice(line.item, own);
+      if (unit) expected = pyRound(unit * qty);
+    }
   }
+  if (expected != null && expected < 1) expected = null;   // never "usually 0.00"
 
   const scored = [];
   for (const c of cands) {
@@ -1059,7 +1109,10 @@ export function choose(line, book, second = null) {
   const firstValue = scored[0][1].value;
   if (sval !== null && sval !== firstValue) {
     const known = scored.some(([, c]) => c.value === sval);
-    if (!(known ? sconf >= DIFFER_MIN : sconf >= DIFFER_SURE && STRICT_MONEY.test(second[0]))) sval = null;
+    // (when the first reading is an unusual price and the amount reader's a normal one,
+    // "158" against 15.00, the amount reader counts as if it were one of the readings)
+    const normal = firstValue / qty > MAX_UNIT_PRICE && MIN_UNIT_PRICE <= sval / qty && sval / qty <= MAX_UNIT_PRICE;
+    if (!(known || normal ? sconf >= DIFFER_MIN : sconf >= DIFFER_SURE && STRICT_MONEY.test(second[0]))) sval = null;
   }
   const differ = sval !== null && sval !== firstValue;
   if (differ) {
@@ -1068,7 +1121,10 @@ export function choose(line, book, second = null) {
       known = [0, { value: sval, prior: 0.0, reason: "second reading" }];
       scored.push(known);
     }
-    if (sconf >= LEAD_MIN && known[1].prior >= LEAD_PRIOR) {
+    // (an unusual price, "341.00" for 2 Wheat B/S, against the amount reader's normal
+    // 34.00: the normal one is shown first; the line is to check either way)
+    const unusualFirst = firstValue / qty > MAX_UNIT_PRICE && MIN_UNIT_PRICE <= sval / qty && sval / qty <= MAX_UNIT_PRICE;
+    if ((sconf >= LEAD_MIN && known[1].prior >= LEAD_PRIOR) || unusualFirst) {
       scored.splice(scored.indexOf(known), 1);
       scored.unshift([scored[0][0] * 1.01 + 1e-6, known[1]]);
     }
@@ -1076,6 +1132,17 @@ export function choose(line, book, second = null) {
   if (expected !== null && !scored.some(([, c]) => c.value === expected)) {
     // ...but never replaces what is written: it is only offered as a choice
     scored.push([0.0, { value: expected, prior: 0.0, reason: "usual price for this item" }]);
+  }
+  const written = cands.reduce((w, c) => (c.prior > w.prior ? c : w), cands[0]);   // what is written, before any context
+  let unusualWritten = null;
+  if (expected !== null && scored[0][1].value !== expected
+      && scored[0][1].value / qty > MAX_UNIT_PRICE && MIN_UNIT_PRICE <= expected / qty && expected / qty <= MAX_UNIT_PRICE) {
+    // "341.00" for 2 Wheat B/S (170.00 each) when 2 usually cost 34.00: the usual price is
+    // shown first, so the total is not thrown far off; the line is to check either way
+    unusualWritten = scored[0][1].value;
+    const usual = scored.find(([, c]) => c.value === expected);
+    scored.splice(scored.indexOf(usual), 1);
+    scored.unshift([scored[0][0] * 1.01 + 1e-6, usual[1]]);
   }
   const [bestS, best] = scored[0];
   const secondS = scored.length > 1 ? scored[1][0] : 0.0;
@@ -1109,6 +1176,17 @@ export function choose(line, book, second = null) {
     status = "check";
     reasons.push(`two readings differ: ${firstValue}.00 or ${sval}.00`);
   }
+  if (best.value !== written.value && written.value / qty > MAX_UNIT_PRICE) {
+    // an unusual written price gave way to a normal one (the usual price, or the amount
+    // reader's): never silently: "7100" may really be 71.00
+    status = "check";
+    reasons.push(`written like ${written.value}.00, an unusual price`
+      + (expected !== null && best.value === expected ? `: usually ${expected}.00` : ""));
+  }
+  if (qty >= 10) {
+    status = "check";   // a big quantity is big money, and often a misread "(1)"
+    reasons.push(`large quantity (${qty}): please check`);
+  }
   if (status === "ok" && best.reason !== "read as written" && expected !== best.value) reasons.push(best.reason);
 
   // choices shown to the user: best reading first, then the usual price (if it
@@ -1122,6 +1200,10 @@ export function choose(line, book, second = null) {
     const i = ordered.findIndex((c) => c.value === sval);
     const [other] = ordered.splice(i, 1);
     ordered.splice(Math.min(ordered.length, expected !== null && expected !== best.value ? 2 : 1), 0, other);
+  }
+  if (!ordered.slice(0, 4).some((c) => c.value === written.value)) {
+    const [w] = ordered.splice(ordered.findIndex((c) => c.value === written.value), 1);
+    ordered.splice(1, 0, w);             // what is written is always one of the choices
   }
   const alts = ordered.slice(0, 4).map((c) => ({ amount: c.value, reason: c.reason }));
   return [best.value, alts, status, reasons, pyRoundN(confidence, 2)];
@@ -1152,23 +1234,26 @@ export function analyse(tokens, width, height, { takenAt = null, book = null, se
     if (spots.length === second.length) spots.forEach((l, i) => seconds.set(l, second[i]));
   }
 
-  // Pass 1: lines written cleanly ("12.00", good OCR) teach us this page's prices.
+  // Pass 1: lines written cleanly ("12.00", good OCR) teach us this page's prices. Not the
+  // amount reader's readings: two lines misread the same way would vouch for each other.
   const pageBook = new PriceBook();
+  const taught = new Map();
   for (const l of lines) {
     if (l.item && l.amountRaw && !l.orphan && !l.special) {
       const r = parseAmount(l.amountRaw);
-      if (r.cleanFormat && l.ocrScore >= 0.9 && r.best) pageBook.add(l.item, r.best.value / (l.qty || 1));
+      // ...and whose quantity is sure (not a big one, not a bare "10" taken as 1). (A line
+      // the amount reader reads differently still teaches: on the owner's page, "Kalyppo
+      // 5.00" read 6.00 by it was right, and caught "Kalyppo (2) 6.00".)
+      if (r.cleanFormat && l.ocrScore >= 0.9 && r.best && !l.qtyGuess && (l.qty || 1) < 10)
+        taught.set(l, pageBook.add(l.item, r.best.value / (l.qty || 1)));
     }
-  }
-  if (book != null) {
-    for (const rec of book.items.values()) for (const p of rec.prices) pageBook.add(rec.name, p);
   }
 
   const entries = [];
   const specials = [];
   const sortedLines = [...lines].sort((a, b) => a.column - b.column || a.row - b.row);
   for (const l of sortedLines) {
-    let [amount, alts, status, reasons, conf] = choose(l, pageBook, seconds.get(l));
+    let [amount, alts, status, reasons, conf] = choose(l, pageBook, seconds.get(l), taught.get(l) ?? null, book);
     if (l.orphan) {
       status = "check";
       reasons = ["amount with no item name next to it", ...reasons];

@@ -71,10 +71,20 @@ def main() -> None:
     ap.add_argument("out")
     ap.add_argument("--fuzz", type=int, default=0, help="number of perturbed variants")
     ap.add_argument("--seed", type=int, default=1234)
+    ap.add_argument("--synthetic", type=int, default=0, help="number of seeded synthetic pages")
     args = ap.parse_args()
 
     pages = sorted((ROOT / "data" / "cache").glob("*.tokens.json"))
     cases = []
+    if args.synthetic:
+        sys.path.insert(0, str(ROOT / "tests"))
+        from synthetic_pages import generate
+        for seed in range(args.seed, args.seed + args.synthetic):
+            page = generate(seed)
+            toks = [t.to_dict() for t in page.tokens]
+            cases.append({"name": f"synthetic {seed}", "file": None, "tokens": toks,
+                          "w": page.width, "h": page.height, "taken_at": TAKEN_AT.isoformat(),
+                          "book": None, **run(toks, page.width, page.height, TAKEN_AT, None)})
     loaded = []
     for p in pages:
         d = json.loads(p.read_text(encoding="utf-8"))

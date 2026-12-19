@@ -73,7 +73,7 @@
 
   <!-- 3. Photo review -->
   <section class="screen" data-screen="review">
-    <header class="bar"><h1>Check the photo</h1></header>
+    <header class="bar"><h1 id="reviewTitle">Check the photo</h1></header>
     <canvas id="preview" class="preview"></canvas>
     <ul class="checks" aria-live="polite" id="checks"></ul>
     <div class="row2">
@@ -117,6 +117,13 @@
     <div id="warnings"></div>
     <div id="checkList"></div>
     <div id="allList" hidden></div>
+    <div class="double">
+      <label class="btn outline">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 7h5l2-3h6l2 3h5v13H2z M16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0"/></svg> <span id="secondLabel">Double-check with a second photo</span>
+        <input type="file" accept="image/*" capture="environment" id="secondInput" class="file">
+      </label>
+      <p class="muted small">Photograph the same page again, from a slightly different angle. Any line the two photos read differently goes to “To check”.</p>
+    </div>
     <div class="cash">
       <label>Cash at hand (optional) <input type="text" inputmode="numeric" id="cashInput" placeholder="0"></label>
       <span id="cashDiff" class="small"></span>

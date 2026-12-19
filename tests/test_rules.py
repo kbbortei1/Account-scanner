@@ -174,9 +174,10 @@ def test_second_looks_again():
         ["could not read the amount '-'", "second reading: please confirm"], 0.88)
 
 
-def _page(rows, extra=()):
-    """A made-up page: each row is (name, [(text, x0, x1), ...]) at 100 px steps."""
-    from system_a.pipeline import analyse
+def _page(rows, extra=(), book=None, second=None):
+    """A made-up page: each row is (name, [(text, x0, x1), ...]) at 100 px steps.
+    second: {token text: (reading, confidence)}, what the amount reader sees at each spot."""
+    from system_a.pipeline import analyse, reading_spots
     toks = [_box(t, x0, y0, x1, y1) for t, x0, y0, x1, y1 in extra]
     for i, (name, parts) in enumerate(rows):
         y = 300 + i * 100
@@ -186,7 +187,92 @@ def _page(rows, extra=()):
     for i in range(6):   # other lines, so the page has a normal shape
         y = 300 + (len(rows) + i) * 100
         toks += [_box(f"Item{i}", 230, y, 480, y + 60), _box("5.00", 700, y, 850, y + 60)]
-    return analyse(toks, 2000, 3000, taken_at=datetime(2026, 12, 19)).to_dict()
+    readings = None
+    if second is not None:
+        def at(q):
+            cx, cy = sum(p[0] for p in q) / 4, sum(p[1] for p in q) / 4
+            for t in toks:
+                if t.quad[0][0] <= cx <= t.quad[1][0] and t.quad[0][1] <= cy <= t.quad[2][1]:
+                    return second.get(t.text)
+            return None
+        readings = [at(q) for q in reading_spots(toks, 2000, 3000)]
+    return analyse(toks, 2000, 3000, taken_at=datetime(2026, 12, 19), book=book, second=readings).to_dict()
+
+
+def _lines(r, name):
+    return [e for e in r["entries"] if e["item"].startswith(name)]
+
+
+def test_a_line_is_checked_against_the_other_lines_of_its_page():
+    # "Tampico (2) 14.00" = 7.00 each, so "Tampico 1.00" may be a 7 read as 1
+    r = _page([("Tampico (2)", [("14.00", 700, 850)]), ("Tampico", [("1.00", 700, 850)])])
+    one = _lines(r, "Tampico")[1]
+    assert one["status"] == "check" and 7 in [a["amount"] for a in one["alternatives"]]
+
+
+def test_two_lines_misread_alike_do_not_vouch_for_each_other():
+    # "4100" is 4.00 with a raised dot read as 1; the amount reader can be fooled the same way
+    r = _page([("Milk", [("4100", 700, 830)]), ("Milk", [("4100", 700, 830)])], second={"4100": ("41.00", 0.99)})
+    assert [e["status"] for e in _lines(r, "Milk")] == ["check", "check"]
+
+
+def test_a_saved_price_is_checked_whatever_the_page_says():
+    book = PriceBook(None)
+    for _ in range(3):
+        book.add("Milk", 4)
+    r = _page([("Milk", [("4100", 700, 830)]), ("Milk", [("4100", 700, 830)]), ("Milk", [("7.00", 700, 830)])],
+              book=book, second={"4100": ("41.00", 0.99)})
+    last = _lines(r, "Milk")[2]
+    assert last["status"] == "check" and 4 in [a["amount"] for a in last["alternatives"]]
+
+
+def test_a_word_run_into_the_amount_is_split_off():
+    e = _lines(_page([("Propa Coil10.00", [])]), "Propa")[0]
+    assert e["amount"] == 10 and e["item"] == "Propa Coil"
+
+
+def test_a_normal_price_goes_before_an_unusual_one():
+    # 2 Wheat B/S at 170.00 each is unusual; "341.00" can also be read 34.00 (17.00 each)
+    e = _lines(_page([("wheat B/s (2)", [("341.00", 700, 860)])], second={"341.00": ("34.00", 0.95)}), "wheat")[0]
+    assert e["amount"] == 34 and e["status"] == "check" and 341 in [a["amount"] for a in e["alternatives"]]
+
+
+def test_an_unusual_written_price_gives_way_to_the_usual_one():
+    # two Wheat at 17.00 each on the page: "341.00" for 2 shows 34.00 first, and is to check
+    r = _page([("wheat", [("17.00", 700, 850)]), ("wheat", [("17.00", 700, 850)]), ("wheat B/s (2)", [("341.00", 700, 860)])])
+    e = _lines(r, "wheat")[2]
+    assert e["amount"] == 34 and e["status"] == "check" and 341 in [a["amount"] for a in e["alternatives"]]
+
+
+def test_a_large_quantity_is_always_checked():
+    e = _lines(_page([("Soft drinks (50) - 20", [])]), "Soft")[0]
+    assert e["status"] == "check" and any("large quantity" in r for r in e["reasons"])
+
+
+def test_an_unusual_written_price_replaced_by_the_usual_one_is_checked():
+    # "7100" reads 71.00 (unusual); the saved price says 7.00. Shown 7, but never silently
+    book = PriceBook(None)
+    for _ in range(3):
+        book.add("Milk", 7)
+    e = _lines(_page([("Milk", [("7100", 700, 830)])], book=book), "Milk")[0]
+    assert e["amount"] == 7 and e["status"] == "check" and 71 in [a["amount"] for a in e["alternatives"]]
+
+
+def test_unsure_quantities_do_not_teach_prices():
+    # "(10)" and a bare "11" taken as "(1)": neither line may vouch for "4100" being 41.00
+    for first in [("Milk (10)", [("410.00", 700, 860)]), ("Milk 11", [("41.00", 700, 860)])]:
+        r = _page([first, ("Milk", [("4100", 700, 830)])])
+        assert _lines(r, "Milk")[1]["status"] == "check", first
+
+
+def test_product_variants_have_their_own_prices():
+    book = PriceBook(None)
+    book.add("Toothbrush", 8)
+    book.add("Toothbrush (kids)", 3)
+    assert book.unit_price("Toothbrush") == 8
+    assert book.unit_price("Toothbrush (kid)") == 3      # a small spelling difference is the same
+    assert book.unit_price("Toothbrush (adults)") is None
+    assert book.unit_price("Bigoo Cola (1)") is None and PriceBook(None).add("Milk (l)", 4)[0] == "milk"
 
 
 def test_money_shaped_amount_beats_a_lone_digit_in_the_name():
@@ -266,3 +352,45 @@ def test_date_with_one_slash_read_as_1(raw):
     from system_a.dates import find_date
     d = find_date([raw], datetime(2026, 12, 19))
     assert d.value.isoformat() == "2026-12-19" and d.source == "page"
+
+
+@pytest.mark.parametrize("name, parts, value", [
+    ("Milk (1 - 7.00", [], 7),
+    ("Rice", [("200.00", 750, 920)], 200),
+    ("Rice(1)-20000", [], 200),
+    ("Milk(1)7.00", [], 7),
+    ("Milk(1)-7-00", [], 7),
+    ("Milk(1)-7·00", [], 7),
+    ("Milk(1)-7oo", [], 7),
+    ("Bread (2) 6.00", [("12u", 750, 900)], 12),
+    ("Oil (2) 15.00", [("30n0", 750, 900)], 30),
+])
+def test_sale_at_top(name, parts, value):
+    r = _page([(name, parts), ("B/F 40.00", [])], [("Fri 18/12126", 220, 50, 560, 110)])
+    assert r["date"]["value"] == "2026-12-18"
+    assert r["total"] == 30 + value
+    assert len(r["entries"]) == 7
+    assert r["specials"][0]["special"] == "brought_forward"
+
+
+def test_bare_three_digits_is_asked():
+    # "480" with no dash: 480.00, or 48.0 written without the last 0? In the owner's book a bare
+    # "150" was 15.00 and big amounts had a dash ("- 480"), so this one is asked, never guessed
+    e = _page([("Crate", [("10", 650, 710), ("480", 1500, 1620)])])["entries"][0]
+    assert e["status"] == "check"
+    assert {48, 480} <= {a["amount"] for a in e["alternatives"]}
+
+
+def test_ambiguous_zero_before_squiggle():
+    e = _page([("Oil(1)-30u", [])])["entries"][0]
+    assert e["status"] == "check"
+    assert {3, 30} <= {a["amount"] for a in e["alternatives"]}
+
+
+def test_synthetic_sales():
+    from synthetic_pages import measure
+    stats = measure()
+    assert stats["silent"] == stats["missing"] == stats["wrong_date"] == 0, stats
+    assert stats["flagged"] < stats["lines"] / 4
+    # pages whose total is wrong before checking are fine: zero silent errors means each
+    # has a flagged line to fix
