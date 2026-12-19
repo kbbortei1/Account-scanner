@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#ffffff">
-<title>System A</title>
+<title>Account Scanner</title>
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -12,40 +12,53 @@
 
   <!-- 1. Start -->
   <section class="screen" data-screen="start">
-    <header class="bar"><h1>System A</h1><span class="muted" id="today"></span></header>
-    <p class="lead">Take a photo of a page of the sales book. System A reads it and adds up the day.</p>
+    <header class="bar"><h1 class="brand"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 8V3h5m8 0h5v5m0 8v5h-5m-8 0H3v-5M7 12h10"/></svg>Account Scanner</h1><span class="muted" id="today"></span></header>
+    <div class="hero">
+      <svg class="ledger" aria-hidden="true" viewBox="0 0 100 84">
+        <circle cx="50" cy="42" r="40" fill="#d3e6ff" stroke="none"/>
+        <g transform="rotate(8 50 42)">
+          <rect x="28" y="10" width="48" height="65" rx="6" fill="currentColor"/>
+          <rect x="24" y="7" width="48" height="65" rx="6" fill="white"/>
+          <path d="M34 19h16M34 30h12m10 0h6M34 39h12m10 0h6M34 48h12m10 0h6M34 59h28" stroke-width="3"/>
+        </g>
+        <path d="M10 32V16h13m54 0h13v16m0 20v16H77m-54 0H10V52" stroke-width="4"/>
+        <path d="M13 43h74" stroke="#00845c" stroke-width="4"/>
+      </svg>
+      <h2>Add up today’s sales</h2>
+      <p>Take a photo of your sales book to get the day’s total.</p>
     <label class="btn primary big" id="scanBtn">
-      <span aria-hidden="true">📷</span> Scan a page
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 7h5l2-3h6l2 3h5v13H2z M16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0"/></svg> Scan a page
       <input type="file" accept="image/*" capture="environment" id="cameraInput" hidden>
     </label>
     <label class="btn outline">
-      <span aria-hidden="true">🖼</span> Choose a photo already taken
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3h18v18H3z M3 18l6-6 4 4 3-3 5 5 M16 8h.1"/></svg> Choose a photo
       <input type="file" accept="image/*" id="galleryInput" hidden>
     </label>
-    <p class="hint">Fit the whole page in the photo, with the date at the top.</p>
+    <p class="hint">Include the whole page and date.</p>
+    </div>
     <h2 class="section">Recent days</h2>
-    <ul class="days" id="days"><li class="muted">Nothing saved yet.</li></ul>
-    <footer class="foot">🔒 Photos stay on this laptop</footer>
+    <ul class="days" id="days"><li class="muted empty"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 2h10l4 4v16H5zM9 10h6m-6 5h6"/></svg><strong>No saved days yet</strong>Your daily totals will appear here.</li></ul>
+    <footer class="foot"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 10h14v11H5z M8 10V7a4 4 0 0 1 8 0v3 M12 14v3"/></svg> Photos stay on your shop laptop</footer>
   </section>
 
   <!-- 2. First-run explanation (shown before the phone asks for the camera) -->
   <section class="screen" data-screen="intro">
     <header class="bar"><h1>Before you start</h1></header>
-    <p class="lead">System A uses your camera to photograph one page of the sales book.</p>
+    <p class="lead">Account Scanner uses your camera to photograph one page of the sales book.</p>
     <ul class="ticks">
-      <li>Your phone may ask <b>“Allow Chrome to take pictures?”</b>. Tap <b>Allow</b>.</li>
-      <li>The photo goes only to the laptop in this shop.</li>
+      <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 7h5l2-3h6l2 3h5v13H2z M16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0"/></svg>If your phone asks for camera access, tap <b>Allow</b>.</li>
+      <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 10h14v11H5z M8 10V7a4 4 0 0 1 8 0v3 M12 14v3"/></svg>The photo goes only to the laptop in this shop.</li>
     </ul>
     <h2 class="section">For a good photo</h2>
     <ul class="ticks">
-      <li>Whole page in view, date visible</li>
-      <li>Good daylight, no shadow, no flash glare</li>
-      <li>Phone held flat above the page</li>
-      <li>Only one page in the photo</li>
-      <li>Wipe the camera lens</li>
+      <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 8V3h5m8 0h5v5m0 8v5h-5m-8 0H3v-5M7 12h10"/></svg>Whole page in view, date visible</li>
+      <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></svg>Good daylight, no shadow, no flash glare</li>
+      <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18v10H3z M7 20h10M17 11h.1"/></svg>Phone held flat above the page</li>
+      <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 2h10l4 4v16H5zM9 10h6m-6 5h6"/></svg>Only one page in the photo</li>
+      <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 3q0 8 7 9-7 1-7 9-1-8-7-9 6-1 7-9M18 2v6m-3-3h6"/></svg>Wipe the camera lens</li>
     </ul>
     <label class="btn primary big">
-      OK, open camera
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 7h5l2-3h6l2 3h5v13H2z M16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0"/></svg> Open camera
       <input type="file" accept="image/*" capture="environment" id="introCameraInput" hidden>
     </label>
     <button class="btn link" data-go="start">Back</button>
@@ -55,7 +68,7 @@
   <section class="screen" data-screen="review">
     <header class="bar"><h1>Check the photo</h1></header>
     <canvas id="preview" class="preview"></canvas>
-    <ul class="checks" id="checks"></ul>
+    <ul class="checks" aria-live="polite" id="checks"></ul>
     <div class="row2">
       <button class="btn outline" id="retakeBtn">Retake</button>
       <button class="btn primary" id="usePhotoBtn">Use photo →</button>
@@ -106,11 +119,11 @@
 
   <!-- 6. Saved -->
   <section class="screen" data-screen="saved">
-    <div class="done">✓</div>
+    <div class="done"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"/></svg></div>
     <h1 class="center" id="savedTitle">Saved</h1>
     <p class="center total" id="savedTotal"></p>
     <p class="center muted" id="savedNote"></p>
-    <a class="btn primary big" id="csvLink" download>⬇ Download CSV</a>
+    <a class="btn primary big" id="csvLink" download>Download CSV</a>
     <button class="btn outline" id="copyTotalBtn">Copy total as text</button>
     <button class="btn outline" data-go="start">Scan another day</button>
   </section>
@@ -124,7 +137,7 @@
 </main>
 
 <!-- Edit sheet -->
-<div class="sheet" id="sheet" hidden>
+<div class="sheet" role="dialog" aria-label="Sale details" id="sheet" hidden>
   <div class="sheet-body">
     <img id="sheetCrop" alt="This line in the photo" class="crop">
     <label>Item <input type="text" id="sheetItem" autocomplete="off"></label>
@@ -139,7 +152,7 @@
     <button class="btn link danger" id="sheetExclude">Not a sale (leave out of total)</button>
   </div>
 </div>
-<div class="toast" id="toast" hidden></div>
+<div class="toast" role="status" id="toast" hidden></div>
 <script src="/static/app.js"></script>
 </body>
 </html>

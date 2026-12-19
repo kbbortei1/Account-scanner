@@ -64,3 +64,22 @@ def test_pricebook_ignores_inconsistent_names():
     pb.add("Bigoo cola", 4)
     assert pb.unit_price("Biscuit") is None
     assert pb.unit_price("bigoo  COLA") == 4
+
+
+def test_missing_page_date_is_warned():
+    from system_a.pipeline import analyse
+    toks = [Token("malta (1) 12.00", 0.95, [[100, 500], [400, 500], [400, 540], [100, 540]])]
+    res = analyse(toks, 1000, 1500, taken_at=datetime(2026, 12, 19, 9, 0))
+    assert res.date["source"] == "photo"
+    assert any(w["code"] == "no_date" for w in res.warnings)
+
+
+def test_usual_price_is_always_offered():
+    from system_a.layout import Line
+    from system_a.pipeline import _choose
+    book = PriceBook(None)
+    book.add("Bigoo Cola", 4)
+    line = Line("Bigoo Cola", 1, "1400", False, [_tok("Bigoo Cola (1) 1400")], None)
+    amount, alts, status, reasons, _ = _choose(line, book)
+    assert status == "check"
+    assert 4 in [a["amount"] for a in alts[:2]]

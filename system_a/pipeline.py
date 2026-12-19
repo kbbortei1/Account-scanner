@@ -118,7 +118,13 @@ def _choose(line: Line, book: PriceBook | None) -> tuple[int | None, list[dict],
     if status == "ok" and best.reason != "read as written" and expected != best.value:
         reasons.append(best.reason)
 
-    alts = [{"amount": c.value, "reason": c.reason} for _, c in scored[:4]]
+    # choices shown to the user: best reading first, then the usual price (if it
+    # differs), then the next readings; at most 4
+    ordered = [best]
+    if expected is not None and expected != best.value:
+        ordered.append(next(c for _, c in scored if c.value == expected))
+    ordered += [c for _, c in scored[1:] if c not in ordered]
+    alts = [{"amount": c.value, "reason": c.reason} for c in ordered[:4]]
     return best.value, alts, status, reasons, round(confidence, 2)
 
 
@@ -159,6 +165,9 @@ def analyse(tokens: list[Token], width: int, height: int, *, taken_at: datetime 
     if d:
         date = {"value": d.value.isoformat(), "source": d.source, "raw": d.raw,
                 "alternatives": [a.isoformat() for a in d.alternatives]}
+        if not d.source.startswith("page"):
+            warnings.append({"code": "no_date", "severity": "warn",
+                             "message": "No date found on the page, so the photo's date was used. Tap the date to change it."})
     else:
         warnings.append({"code": "no_date", "message": "No date found on the page. Please set it.", "severity": "warn"})
     if layout.ignored:
