@@ -133,14 +133,14 @@ async function loadDays() {
   // drafts: pages read but not saved yet, newest first, so none get lost
   drafts.sort((a, b) => (a.created < b.created ? 1 : -1));
   $("#draftsBox").hidden = !drafts.length;
-  $("#drafts").innerHTML = drafts.map((s) => `<li><button data-act="openscan" data-id="${esc(s.id)}"><span>${fmtDate(s.result.date.value)} · read ${esc(timeAgo(s.created))}</span>
-      <span>${cedis(s.result.total)} <b class="st-check">! ${s.result.stats.to_check}</b></span></button></li>`).join("");
+  $("#drafts").innerHTML = drafts.map((s) => `<li><button data-act="openscan" data-id="${esc(s.id)}"><span>${fmtDate(s.result.date.value)} · read ${esc(timeAgo(s.created))}<small><b class="st-check">To check ${s.result.stats.to_check}</b></small></span>
+      <span>${cedis(s.result.total)}</span></button></li>`).join("");
 
   const all = Object.values(byDay).sort((a, b) => (a.date < b.date ? 1 : -1));
   const days = showAllDays ? all : all.slice(0, 14);
   if (!all.length) { $("#days").innerHTML = EMPTY_DAYS; return; }
-  $("#days").innerHTML = days.map((d) => `<li><button data-act="openday" data-day="${esc(d.date)}"><span>${fmtDate(d.date)}${d.pages > 1 ? ` · ${d.pages} pages` : ""}</span>
-      <span>${cedis(d.total)} ${d.unchecked ? `<b class="st-check">! ${d.unchecked}</b>` : '<b class="st-ok">✓</b>'}</span></button></li>`).join("")
+  $("#days").innerHTML = days.map((d) => `<li><button data-act="openday" data-day="${esc(d.date)}"><span>${fmtDate(d.date)}${d.pages > 1 ? ` · ${d.pages} pages` : ""}<small>${d.unchecked ? `<b class="st-check">To check ${d.unchecked}</b>` : '<b class="st-ok">Checked</b>'}</small></span>
+      <span>${cedis(d.total)}</span></button></li>`).join("")
     + (all.length > days.length ? `<li><button class="btn link" data-act="alldays">Show all ${all.length} days</button></li>` : "");
 }
 function timeAgo(iso) {
@@ -160,8 +160,8 @@ async function openDay(day, how = "push") {
   $("#dayTitle").textContent = fmtDate(day);
   $("#dayTotal").textContent = cedis(sum.total);
   $("#dayNote").textContent = `${scans.length} page${scans.length > 1 ? "s" : ""}${sum.unchecked ? ` · ${sum.unchecked} not checked` : ""}`;
-  $("#dayPages").innerHTML = scans.map((s, i) => `<li><button data-act="openscan" data-id="${esc(s.id)}"><span>Page ${i + 1} · ${s.result.entries.length} lines</span>
-      <span>${cedis(s.result.total)} ${s.result.stats.to_check ? `<b class="st-check">! ${s.result.stats.to_check}</b>` : '<b class="st-ok">✓</b>'}</span></button></li>`).join("");
+  $("#dayPages").innerHTML = scans.map((s, i) => `<li><button data-act="openscan" data-id="${esc(s.id)}"><span>Page ${i + 1} · ${s.result.entries.length} lines<small>${s.result.stats.to_check ? `<b class="st-check">To check ${s.result.stats.to_check}</b>` : '<b class="st-ok">Checked</b>'}</small></span>
+      <span>${cedis(s.result.total)}</span></button></li>`).join("");
   setCsvLink($("#dayCsvLink"), day, scans);
   show("day", how, { day });
 }
@@ -205,10 +205,10 @@ async function reviewPhoto(file) {
     canvas.getContext("2d").drawImage(page, 0, 0, canvas.width, canvas.height);
     const q = (pendingQuality = { ...quality(page), W, H });
     const items = [
-      q.sharp >= 300 ? ["✓ Sharp", ""] : ["⚠ Looks blurry. Hold still or wipe the lens.", "bad"],
-      q.mean >= 70 ? ["✓ Bright enough", ""] : ["⚠ Too dark. Move to better light.", "bad"],
-      q.glare < 0.08 ? ["✓ No strong glare", ""] : ["⚠ Glare on the page. Tilt the phone a little.", "bad"],
-      Math.max(W, H) >= 2000 ? [`✓ Big enough (${W}×${H})`, ""] : [`⚠ Small photo (${W}×${H}). Use the camera at full size.`, "bad"],
+      q.sharp >= 300 ? ["Sharp", ""] : ["Looks blurry. Hold still or wipe the lens.", "bad"],
+      q.mean >= 70 ? ["Bright enough", ""] : ["Too dark. Move to better light.", "bad"],
+      q.glare < 0.08 ? ["No strong glare", ""] : ["Glare on the page. Tilt the phone a little.", "bad"],
+      Math.max(W, H) >= 2000 ? [`Big enough (${W}×${H})`, ""] : [`Small photo (${W}×${H}). Use the camera at full size.`, "bad"],
     ];
     $("#checks").innerHTML = items.map(([t, c]) => `<li class="${c}">${t}</li>`).join("");
     const bad = items.some(([, c]) => c);
@@ -366,15 +366,15 @@ function recount() {
 
 function render() {
   const r = scan.result;
-  $("#dateChip").textContent = "📅 " + fmtDate(r.date.value) + " ✎";
+  $("#dateChip").textContent = "Edit date · " + fmtDate(r.date.value);
   $("#dateSource").textContent = { page: "read from the page", "page (year from photo date)": "from the page; year from photo date", photo: "from the photo's date", user: "set by you" }[r.date.source] || r.date.source;
   const nCheck = toCheck().length;
   $("#total").textContent = cedis(r.total);
-  $("#totalNote").textContent = nCheck ? `${nCheck} to check · ${entries().length - nCheck} ok` : "All lines checked ✓";
+  $("#totalNote").textContent = nCheck ? `${nCheck} to check · ${entries().length - nCheck} ok` : "All lines checked";
   $("#nCheck").textContent = nCheck; $("#nAll").textContent = entries().length;
   $("#tabCheck").setAttribute("aria-selected", tab === "check"); $("#tabAll").setAttribute("aria-selected", tab === "all");
   $("#checkList").hidden = tab !== "check"; $("#allList").hidden = tab !== "all";
-  $("#warnings").innerHTML = (r.warnings || []).map((w) => `<div class="warn">⚠ ${esc(w.message)}</div>`).join("");
+  $("#warnings").innerHTML = (r.warnings || []).map((w) => `<div class="warn">${esc(w.message)}</div>`).join("");
   $("#saveBtn").textContent = scan.confirmed ? "Save changes" : "Confirm & save";
   renderCheck(); renderAll(); updateCash(); fillCrops();
 }
@@ -413,7 +413,7 @@ function fillCrops() {
 function renderCheck() {
   const list = toCheck();
   if (!list.length) {
-    $("#checkList").innerHTML = `<div class="alldone">All checked ✓<br><span class="muted small">Look over “All”, then save.</span></div>`;
+    $("#checkList").innerHTML = `<div class="alldone">All checked<br><span class="muted small">Look over “All”, then save.</span></div>`;
     return;
   }
   $("#checkList").innerHTML = list.map((e, i) => {
@@ -424,7 +424,7 @@ function renderCheck() {
       <div class="meta"><span>Column ${e.column} · line ${e.row}</span><span>${i + 1} of ${list.length}</span></div>
       ${e.bbox ? `<img class="crop" data-crop="${esc(e.id)}" alt="Photo of this line">` : ""}
       <div class="name">${esc(e.item)}${e.qty ? ` <span class="muted">×${e.qty}</span>` : ""}</div>
-      <div class="why">⚠ ${esc(e.reasons.join(" · ") || "please check")}${e.raw_amount ? ` <span class="muted">(read “${esc(e.raw_amount)}”)</span>` : ""}</div>
+      <div class="why">${esc(e.reasons.join(" · ") || "please check")}${e.raw_amount ? ` <span class="muted">(read “${esc(e.raw_amount)}”)</span>` : ""}</div>
       <div class="chips">${chips}<button data-act="edit" data-id="${esc(e.id)}" aria-label="Type the amount">Edit</button></div>
       <div class="actions"><button class="btn outline" data-act="exclude" data-id="${esc(e.id)}">Not a sale</button>
       <button class="btn link" data-act="skip" data-id="${esc(e.id)}">Skip</button></div></div>`;
@@ -441,7 +441,7 @@ function renderAll() {
     html += `<div class="col-head"><span>${c === "0" ? "Added by hand" : "Column " + c}</span><span>${amt(sub)}</span></div>`;
     html += list.map((e) => `<button class="line ${e.status}" data-act="edit" data-id="${esc(e.id)}">
       <span class="n">${e.row}</span><span class="item">${esc(e.item)}</span><span class="q">${e.qty ? "×" + e.qty : ""}</span>
-      <span class="amt">${amt(e.amount)}</span><span>${e.status === "check" ? '<b class="st-check" aria-label="to check">⚠</b>' : e.status === "excluded" ? "–" : '<b class="st-ok" aria-label="checked">✓</b>'}</span></button>`).join("");
+      <span class="amt">${amt(e.amount)}</span><span>${e.status === "check" ? '<b class="st-check" aria-label="to check">!</b>' : e.status === "excluded" ? "–" : '<b class="st-ok" aria-label="checked"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"/></svg></b>'}</span></button>`).join("");
   }
   html += `<button class="btn outline" data-act="add">+ Add a missed line</button>`;
   $("#allList").innerHTML = html;
@@ -484,7 +484,7 @@ async function saveEntry(e, change, next) {
   const old = { ...e };
   const diff = await commit(() => Object.assign(e, change), () => { for (const k of Object.keys(e)) delete e[k]; Object.assign(e, old); });
   if (diff == null) return;
-  toast(diff ? `✓ Total ${diff > 0 ? "+" : "−"}${amt(Math.abs(diff))}` : "✓ Saved");
+  toast(diff ? `Total ${diff > 0 ? "+" : "−"}${amt(Math.abs(diff))}` : "Saved");
   if (next) $("#checkList .card")?.scrollIntoView({ behavior: "smooth", block: "center" });
 }
 
@@ -518,7 +518,7 @@ $("#sheetSave").addEventListener("click", async () => {
   const n = entries().filter((x) => x.id.startsWith("added")).length + 1;
   const line = { id: `added${n}`, column: 0, row: n, ...body, raw_amount: null, alternatives: [], status: "added",
     reasons: ["added by hand"], confidence: 1, bbox: null, special: null };
-  if (await commit(() => entries().push(line), () => entries().splice(entries().indexOf(line), 1)) != null) toast("✓ Line added");
+  if (await commit(() => entries().push(line), () => entries().splice(entries().indexOf(line), 1)) != null) toast("Line added");
 });
 
 // ---- Date
@@ -543,7 +543,7 @@ function updateCash() {
   const v = wholeAmount(text);
   if (v == null) { $("#cashDiff").textContent = "Type whole cedis, like 450"; return; }
   const d = v - scan.result.total;
-  $("#cashDiff").textContent = d === 0 ? "Matches the total ✓" : `Difference: ${d > 0 ? "+" : "−"}${cedis(Math.abs(d))}`;
+  $("#cashDiff").textContent = d === 0 ? "Matches the total" : `Difference: ${d > 0 ? "+" : "−"}${cedis(Math.abs(d))}`;
 }
 $("#cashInput").addEventListener("input", updateCash);
 

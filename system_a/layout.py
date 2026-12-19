@@ -184,6 +184,9 @@ class _Geometry:
         return t.cy + math.tan(ang) * (x_ref - t.cx)
 
 
+_DATE_SHAPE = re.compile(r"\d{1,2}\s*[/.\-]\s*\d{1,2}\s*[/.\-]\s*\d{2,4}")
+
+
 def build_layout(tokens: list[Token], width: int, height: int) -> PageLayout:
     tokens = [t for t in tokens if t.score >= 0.3 and t.text.strip()]
     geo = _Geometry(tokens)
@@ -195,7 +198,9 @@ def build_layout(tokens: list[Token], width: int, height: int) -> PageLayout:
     rest: list[Token] = []
     for t in sorted(tokens, key=lambda t: t.y0):
         digits = sum(c.isdigit() for c in t.text)
-        if t.y0 < 0.12 * height and digits >= 5 and digits / max(1, len(t.text.replace(" ", ""))) > 0.7:
+        # "18/12/26", or a date with a weekday in front ("Wed 16/12/26")
+        mostly_digits = digits / max(1, len(t.text.replace(" ", ""))) > 0.7
+        if t.y0 < 0.12 * height and digits >= 5 and (mostly_digits or _DATE_SHAPE.search(t.text)):
             date_texts.append(t.text)
         else:
             rest.append(t)
@@ -275,7 +280,9 @@ def build_layout(tokens: list[Token], width: int, height: int) -> PageLayout:
         first = line["frags"][0].token
         for ai, a in enumerate(amounts):
             gap = a.token.x0 - last.x1
-            if a.token.x0 <= first.x0 + 0.5 * h or gap > 0.32 * width or gap < -1.5 * h:
+            # the column check below keeps amounts from pairing across columns, so the
+            # gap can be wide (some books rule the amount column far from the names)
+            if a.token.x0 <= first.x0 + 0.5 * h or gap > 0.7 * width or gap < -1.5 * h:
                 continue
             if col_of(a.token) != col_of(first):
                 continue

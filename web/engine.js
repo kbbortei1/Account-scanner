@@ -711,6 +711,8 @@ function assignColumns(lines, geo, width) {
 }
 
 /** Lines of the page: {lines, dateTexts, ignored, angleDeg}. */
+const DATE_SHAPE = /\d{1,2}\s*[/.\-]\s*\d{1,2}\s*[/.\-]\s*\d{2,4}/;
+
 export function buildLayout(tokensIn, width, height) {
   const tokens = tokensIn.map(Token.from).filter((t) => t.score >= 0.3 && pyStrip(t.text));
   const geo = new Geometry(tokens);
@@ -722,7 +724,9 @@ export function buildLayout(tokensIn, width, height) {
   let rest = [];
   for (const t of [...tokens].sort((a, b) => a.y0 - b.y0)) {
     const digits = countIf(t.text, isDigit);
-    if (t.y0 < 0.12 * height && digits >= 5 && digits / Math.max(1, cpLen(t.text.replaceAll(" ", ""))) > 0.7) {
+    // "18/12/26", or a date with a weekday in front ("Wed 16/12/26")
+    const mostlyDigits = digits / Math.max(1, cpLen(t.text.replaceAll(" ", ""))) > 0.7;
+    if (t.y0 < 0.12 * height && digits >= 5 && (mostlyDigits || DATE_SHAPE.test(t.text))) {
       dateTexts.push(t.text);
     } else {
       rest.push(t);
@@ -798,7 +802,9 @@ export function buildLayout(tokensIn, width, height) {
     const first = line.frags[0].token;
     amounts.forEach((a, ai) => {
       const gap = a.token.x0 - last.x1;
-      if (a.token.x0 <= first.x0 + 0.5 * h || gap > 0.32 * width || gap < -1.5 * h) return;
+      // the column check below keeps amounts from pairing across columns, so the
+      // gap can be wide (some books rule the amount column far from the names)
+      if (a.token.x0 <= first.x0 + 0.5 * h || gap > 0.7 * width || gap < -1.5 * h) return;
       if (colOf(a.token) !== colOf(first)) return;
       const dy = geo.rowOffset(last, a.token);
       if (Math.abs(dy) > 0.75 * h) return;

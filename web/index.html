@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#ffffff">
+<meta name="theme-color" content="#faf7ed">
 <meta name="description" content="Photograph a handwritten sales book and get the day's total. Reads on your phone; photos never leave it.">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
@@ -16,36 +16,26 @@
 
   <!-- 1. Start -->
   <section class="screen" data-screen="start">
-    <header class="bar"><h1 class="brand"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 8V3h5m8 0h5v5m0 8v5h-5m-8 0H3v-5M7 12h10"/></svg>Account Scanner</h1><span class="muted" id="today"></span></header>
+    <header class="bar"><h1 class="brand"><svg aria-hidden="true" viewBox="0 0 32 32"><path d="M4 4h24v24H4zM19 4v19M4 11h24M4 17h24M4 23h24"/></svg>Account Scanner</h1></header>
     <div class="hero">
-      <svg class="ledger" aria-hidden="true" viewBox="0 0 100 84">
-        <circle cx="50" cy="42" r="40" fill="#d3e6ff" stroke="none"/>
-        <g transform="rotate(8 50 42)">
-          <rect x="28" y="10" width="48" height="65" rx="6" fill="currentColor"/>
-          <rect x="24" y="7" width="48" height="65" rx="6" fill="white"/>
-          <path d="M34 19h16M34 30h12m10 0h6M34 39h12m10 0h6M34 48h12m10 0h6M34 59h28" stroke-width="3"/>
-        </g>
-        <path d="M10 32V16h13m54 0h13v16m0 20v16H77m-54 0H10V52" stroke-width="4"/>
-        <path d="M13 43h74" stroke="#00845c" stroke-width="4"/>
-      </svg>
-      <h2>Add up today’s sales</h2>
-      <p>Take a photo of your sales book to get the day’s total.</p>
+      <div class="register"><h2>Sales book</h2><span id="today" class="muted"></span></div>
+      <p>Photograph one page to total your sales. Include the date.</p>
     <label class="btn primary big" id="scanBtn">
       <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 7h5l2-3h6l2 3h5v13H2z M16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0"/></svg> Scan a page
-      <input type="file" accept="image/*" capture="environment" id="cameraInput" hidden>
+      <input type="file" accept="image/*" capture="environment" id="cameraInput" class="file">
     </label>
     <label class="btn outline">
       <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3h18v18H3z M3 18l6-6 4 4 3-3 5 5 M16 8h.1"/></svg> Choose a photo
-      <input type="file" accept="image/*" id="galleryInput" hidden>
+      <input type="file" accept="image/*" id="galleryInput" class="file">
     </label>
-    <p class="hint">Include the whole page and date.</p>
+
     </div>
     <div id="draftsBox" hidden>
       <h2 class="section">Not saved yet</h2>
       <ul class="days" id="drafts"></ul>
     </div>
     <h2 class="section">Recent days</h2>
-    <ul class="days" id="days"><li class="muted empty"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 2h10l4 4v16H5zM9 10h6m-6 5h6"/></svg><strong>No saved days yet</strong>Your daily totals will appear here.</li></ul>
+    <ul class="days" id="days"><li class="muted empty"><strong>No saved days yet</strong>Daily totals will appear here.</li></ul>
     <footer class="foot"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 10h14v11H5z M8 10V7a4 4 0 0 1 8 0v3 M12 14v3"/></svg> Photos stay on this phone. Nothing is uploaded.</footer>
   </section>
 
@@ -67,7 +57,7 @@
     </ul>
     <label class="btn primary big">
       <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 7h5l2-3h6l2 3h5v13H2z M16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0"/></svg> Open camera
-      <input type="file" accept="image/*" capture="environment" id="introCameraInput" hidden>
+      <input type="file" accept="image/*" capture="environment" id="introCameraInput" class="file">
     </label>
     <button class="btn link" data-go="start">Back</button>
   </section>
@@ -166,7 +156,7 @@
     <label>Item <input type="text" id="sheetItem" autocomplete="off"></label>
     <div class="row2">
       <label>Qty <input type="text" inputmode="numeric" pattern="[0-9]*" id="sheetQty"></label>
-      <label>Amount <span class="amountfield"><input type="text" inputmode="numeric" pattern="[0-9]*" id="sheetAmount"><span>.00</span></span></label>
+      <label>Amount (GH₵) <span class="amountfield"><input type="text" inputmode="numeric" pattern="[0-9]*" id="sheetAmount"><span>.00</span></span></label>
     </div>
     <div class="row2">
       <button class="btn outline" id="sheetCancel">Cancel</button>

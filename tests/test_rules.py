@@ -100,3 +100,23 @@ def test_csv_cells_cannot_become_formulas():
     assert _csv_cell("Bigoo Cola") == "Bigoo Cola"
     assert _csv_cell("48.00") == "48.00"
     assert _csv_cell(3) == 3
+
+
+def _box(text, x0, y0, x1, y1, score=0.95):
+    return Token(text, score, [[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+
+
+def test_date_with_weekday_and_amounts_ruled_far_from_names():
+    # a book with a separate amount column far to the right of the names
+    from system_a.pipeline import analyse
+    toks = [_box("Wed 16/12/26", 250, 130, 700, 200)]
+    names = ["Bread", "Sugar", "Rice", "Soap", "Salt", "Oil"]
+    amounts = ["16.00", "14.00", "95.00", "8.00", "3.00", "38.00"]
+    for i, (n, a) in enumerate(zip(names, amounts)):
+        y = 300 + i * 100
+        toks.append(_box(n, 230, y, 480, y + 60))
+        toks.append(_box(a, 1500, y - 20, 1700, y + 40))   # 1000 px away, slightly higher
+    r = analyse(toks, 2400, 3200, taken_at=datetime(2026, 12, 19)).to_dict()
+    assert r["date"]["value"] == "2026-12-16" and r["date"]["source"] == "page"
+    assert r["total"] == 174
+    assert all(e["item"] in names for e in r["entries"])
