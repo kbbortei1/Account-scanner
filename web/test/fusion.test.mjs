@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mergeResults } from "../fusion.js";
+import { dayCSV } from "../format.js";
+import { mergeResults, joinSpread } from "../fusion.js";
 
 // a reading of a page: lines [item, amount, status], one column, 100 px apart; dx/dy = where this photo sits
 function reading(lines, { dx = 0, dy = 0, date = { value: "2026-12-18", source: "page" } } = {}) {
@@ -93,4 +94,39 @@ test("a third photo lines up the same way", () => {
   assert.deepEqual(m3.entries.map((e) => e.item), ["Milk", "Bread", "Eggs", "Soap"]);
   assert.equal(m3.stats.only_second, 0);
   assert.equal(m3.stats.photos, 3);
+});
+
+test("two pages share a written date, preserve repeated sales and map right crops", () => {
+  const left = reading([["Milk",1.5]]);
+  const right = reading([["Milk",1.5]], {date:{source:"photo",value:"2026-12-21"}});
+  right.warnings.push({code:"no_date"});
+  const result = joinSpread(left,right,1150);
+  assert.equal(result.date.value,"2026-12-18");
+  assert.equal(result.warnings.length,0);
+  assert.equal(result.total,3);
+  assert.deepEqual(result.entries.map(e=>e.id),["c1r1","c2r1"]);
+  assert.equal(result.entries[1].bbox[0],1350);
+  assert.equal(result.entries[1].spot[0][0],1150);
+  assert.equal(right.entries[0].bbox[0],200);
+  const csv = dayCSV(result.date.value,[{result},{result:left}]);
+  assert.match(csv,/2026-12-18,2,2,1,Milk/);
+  assert.match(csv,/2026-12-18,3,1,1,Milk/);
+  assert.match(csv,/TOTAL,,4[.]50/);
+});
+
+test("an empty side and conflicting dates are visible", () => {
+  const a = reading([]);
+  const b = reading([["Juice",4]],{date:{source:"page",value:"2026-12-19"}});
+  assert.deepEqual(joinSpread(a,b,1000).warnings.map(w=>w.code),["empty_side","spread_date"]);
+  a.date.source="photo";
+  assert.equal(joinSpread(a,b,1000).date.value,b.date.value);
+});
+
+test("double-check never matches a repeated item across the fold", () => {
+  const first = joinSpread(reading([["Milk",5]]),reading([["Milk",7]]),1000);
+  const second = joinSpread(reading([]),reading([["Milk",7]]),1200);
+  const merged = mergeResults(first,second);
+  assert.deepEqual(merged.entries.map(e=>[e.side,e.status]),[["left","check"],["right","ok"]]);
+  assert.equal(merged.total,12);
+  assert.throws(()=>mergeResults(first,reading([])),/same number/);
 });

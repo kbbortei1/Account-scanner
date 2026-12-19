@@ -3,7 +3,7 @@
 // book live in this browser's storage. Nothing is uploaded anywhere.
 import { createOCR, cropAmount, pixelsOf, pageLighting, possibleStrike } from "./ocr.js";
 import { analyse, readingSpots, PriceBook } from "./engine.js";
-import { mergeResults } from "./fusion.js";
+import { mergeResults, joinSpread } from "./fusion.js";
 import { checkScan, roundMoney, excessive, moneyInput, dayCSV, verified, unreviewed } from "./format.js";
 
 const $ = (s) => document.querySelector(s);
@@ -171,7 +171,7 @@ async function loadDays() {
     if (!s.confirmed) { drafts.push(s); continue; }
     const d = s.result.date.value;
     const r = (byDay[d] ||= { date: d, total: 0, pages: 0, unchecked: 0, ids: [] });
-    r.total += s.result.total; r.pages++; r.unchecked += unreviewed(s); r.ids.push(s.id);
+    r.total += s.result.total; r.pages += s.result.spread ? 2 : 1; r.unchecked += unreviewed(s); r.ids.push(s.id);
   }
   // drafts: pages read but not saved yet, newest first, so none get lost
   drafts.sort((a, b) => (a.created < b.created ? 1 : -1));
@@ -205,8 +205,8 @@ async function openDay(day, how = "push") {
   const sum = summarise(scans);
   $("#dayTitle").textContent = fmtDate(day);
   $("#dayTotal").textContent = (sum.unchecked ? "Estimate " : "") + cedis(sum.total);
-  $("#dayNote").textContent = `${scans.length} page${scans.length > 1 ? "s" : ""}${sum.unchecked ? ` · ${sum.unchecked} not checked` : ""}`;
-  $("#dayPages").innerHTML = scans.map((s, i) => `<li><button data-act="openscan" data-id="${esc(s.id)}"><span>Page ${i + 1} · ${s.result.entries.length} lines<small>${unreviewed(s) ? `<b class="st-check">Unverified ${unreviewed(s)}</b>` : '<b class="st-ok">Checked</b>'}</small></span>
+  $("#dayNote").textContent = `${sum.pages} page${sum.pages > 1 ? "s" : ""}${sum.unchecked ? ` · ${sum.unchecked} not checked` : ""}`;
+  $("#dayPages").innerHTML = scans.map((s, i) => `<li><button data-act="openscan" data-id="${esc(s.id)}"><span>Scan ${i + 1}${s.result.spread ? " (2 pages)" : ""} · ${s.result.entries.length} lines<small>${unreviewed(s) ? `<b class="st-check">Unverified ${unreviewed(s)}</b>` : '<b class="st-ok">Checked</b>'}</small></span>
       <span>${cedis(s.result.total)}</span></button></li>`).join("");
   setCsvLink($("#dayCsvLink"), day, scans);
   show("day", how, { day });
@@ -226,6 +226,10 @@ for (const id of ["#cameraInput", "#galleryInput", "#introCameraInput", "#second
     if (!file) return;
     if (id === "#secondInput") { if (!scan) return; secondFor = scan.id; }
     else if (!(id === "#cameraInput" && current() === "review" && secondFor)) secondFor = null;   // Retake keeps the mode
+    if (!(id === "#cameraInput" && current() === "review")) {
+      $("#twoPages").checked = !!secondFor && !!scan?.result.spread;
+      $("#fold").value = 50;
+    }
     reviewPhoto(file);
   });
 }
@@ -233,12 +237,31 @@ for (const id of ["#cameraInput", "#galleryInput", "#introCameraInput", "#second
 // ---- Photo review: quick quality checks before the slow read
 let pending = null, pendingQuality = null, pendingPage = null, pendingFailed = false;
 
+function previewFold() {
+  const both = $("#twoPages").checked;
+  $("#foldControls").hidden = !both;
+  if (!pendingPage) return;
+  const canvas = $("#preview"), ctx = canvas.getContext("2d");
+  ctx.drawImage(pendingPage, 0, 0, canvas.width, canvas.height);
+  if (both) {
+    const x = canvas.width * Number($("#fold").value) / 100;
+    ctx.fillStyle = "white";
+    ctx.fillRect(x-4, 0, 8, canvas.height);
+    ctx.fillStyle = "#811f3b";
+    ctx.fillRect(x-2, 0, 4, canvas.height);
+  }
+}
+$("#twoPages").addEventListener("change", previewFold);
+$("#fold").addEventListener("input", previewFold);
+
 async function reviewPhoto(file) {
   if (busy) { toast("Still reading the last page. Please wait.", 3000); return; }
   pending = file; pendingQuality = null; pendingPage = null; pendingFailed = false;
+  $("#twoPages").disabled = !!secondFor;
+  previewFold();
   // the intro (first run) is replaced too: Back from here goes to the start
   show("review", ["review", "intro"].includes(current()) ? "replace" : "push");
-  $("#reviewTitle").textContent = secondFor ? "Second photo of the same page" : "Check the photo";
+  $("#reviewTitle").textContent = secondFor ? "Check the second photo" : "Check the photo";
   $("#checks").innerHTML = "<li class='muted'>Checking…</li>";
   warmUp().catch(() => {});                   // start loading the reader in the background
   try {
@@ -269,7 +292,7 @@ async function reviewPhoto(file) {
     $("#retakeBtn").className = bad ? "btn primary" : "btn outline";
     $("#usePhotoBtn").className = bad ? "btn outline" : "btn primary";
     $("#usePhotoBtn").textContent = bad ? "Use anyway →" : "Use photo →";
-    pendingQuality = q; pendingPage = page;   // only now is the photo ready to read
+    pendingQuality = q; pendingPage = page; previewFold();   // only now is the photo ready to read
   } catch (e) {
     if (pending !== file) return;
     pendingFailed = true;
@@ -303,7 +326,8 @@ $("#retakeBtn").addEventListener("click", () => $("#cameraInput").click());
 $("#usePhotoBtn").addEventListener("click", () => {
   if (!pending) { show("start", "replace"); return; }
   if (!pendingPage) { toast(pendingFailed ? "This photo could not be opened. Take it again." : "Still opening the photo…"); return; }
-  readPhoto(pending, pendingQuality, pendingPage, secondFor);
+  const split = $("#twoPages").checked ? Math.round(pendingPage.width * Number($("#fold").value) / 100) : 0;
+  readPhoto(pending, pendingQuality, pendingPage, secondFor, split);
   secondFor = null;
 });
 
@@ -427,7 +451,7 @@ function setStage(stage) {
 let shown = 0;
 function bump(p) { shown = Math.max(shown, p); $("#progressBar").style.width = Math.round(shown * 100) + "%"; }
 
-async function readPhoto(file, q, page, into = null) {
+async function readPhoto(file, q, page, into = null, split = 0) {
   if (busy) { show("reading", "replace"); return; }
   busy = true;
   releasePage();
@@ -447,29 +471,48 @@ async function readPhoto(file, q, page, into = null) {
     $("#readingNote").textContent = "Keep this screen open. It takes about 15–60 seconds, depending on the phone.";
 
     const t0 = performance.now();
-    const res = await ocr.read(page, (stage, p) => { setStage(stage); bump(0.2 + p * 0.75); }, { twice: true });
-    setStage("totals");
     const takenAt = file.lastModified ? new Date(file.lastModified) : new Date();
-    // second opinion on every amount (and on lines where none was found) from our own amount reader
-    let second = null;
-    if (ocr.hasAmountReader) {
-      try { second = await ocr.readAmounts(page, readingSpots(res.tokens, res.width, res.height)); }
-      catch (e) { console.warn("amount reader failed; using the first reading only", e); }
-    }
-    const result = analyse(res.tokens, res.width, res.height, { takenAt, book: await priceBook(into), second });
-    try {
-      const ctx = page.getContext("2d");
-      for (const e of result.entries) {
-        if (possibleStrike(ctx, e)) e.strike = true;
+    const book = await priceBook(into);
+    async function readSide(page, index) {
+      const res = await ocr.read(page, (stage, p) => { setStage(stage); bump(0.2 + (index + p) * 0.75 / (split ? 2 : 1)); }, { twice: true });
+      // second opinion on every amount (and on lines where none was found) from our own amount reader
+      let second = null;
+      if (ocr.hasAmountReader) {
+        try { second = await ocr.readAmounts(page, readingSpots(res.tokens, res.width, res.height)); }
+        catch (e) { console.warn("amount reader failed; using the first reading only", e); }
       }
-    } catch {
-      result.warnings.push({code: "strike", severity: "warn", message: "Check for crossed-out lines manually."});
+      const result = analyse(res.tokens, res.width, res.height, { takenAt, book, second });
+      try {
+        const ctx = page.getContext("2d");
+        for (const e of result.entries) {
+          if (possibleStrike(ctx, e)) e.strike = true;
+        }
+      } catch {
+        result.warnings.push({code: "strike", severity: "warn", message: "Check for crossed-out lines manually."});
+      }
+      if (!second || res.stats.retryFailed) result.warnings.push({
+        code: "limited_read", severity: "warning",
+        message: "Some reading checks were unavailable. Review the figures against the photo before saving."
+      });
+      if (LOCAL) window.__lastRead = { tokens: res.tokens, width: res.width, height: res.height, second };   // for the test hook
+      return result;
     }
-    if (!second || res.stats.retryFailed) result.warnings.push({
-      code: "limited_read", severity: "warning",
-      message: "Some reading checks were unavailable. Review the figures against the photo before saving."
-    });
-    if (LOCAL) window.__lastRead = { tokens: res.tokens, width: res.width, height: res.height, second };   // for the test hook
+    let result;
+    if (split) {
+      // Sequential inference limits memory use on phones.
+      const side = canvasOf(split, page.height);
+      const halves = [];
+      try {
+        for (const [index, x, width] of [[0, 0, split], [1, split, page.width - split]]) {
+          $("#readingNote").textContent = index ? "Reading the right page (2 of 2)" : "Reading the left page (1 of 2)";
+          side.width = width;
+          side.getContext("2d").drawImage(page, x, 0, width, page.height, 0, 0, width, page.height);
+          halves.push(await readSide(side, index));
+        }
+      } finally { side.width = side.height = 1; }
+      result = joinSpread(halves[0], halves[1], split);
+    } else result = await readSide(page, 0);
+    setStage("totals");
     result.warnings = [...qualityWarnings(q), ...result.warnings];
     result.stats.ocr_seconds = Math.round((performance.now() - t0) / 100) / 10;
     result.stats.backend = ocr.backend;
@@ -607,7 +650,19 @@ function render() {
       <button class="btn link" data-act="restore" data-id="${esc(e.id)}">Restore to review</button></div>`);
   }
   $("#saveBtn").textContent = scan.confirmed ? "Save changes" : "Confirm & save";
-  $("#secondLabel").textContent = (r.stats.photos || 1) > 1 ? "Add another photo of this page" : "Double-check with a second photo";
+  const summary = $("#spreadSummary");
+  summary.hidden = !r.spread;
+  if (r.spread) {
+    summary.innerHTML = [["left","Left page"],["right","Right page"],[undefined,"Added by hand"]].map(([side,label]) => {
+      const rows = r.entries.filter(e => e.side === side && e.status !== "excluded");
+      if (!side && !rows.length) return "";
+      const counted = rows.filter(e => e.amount != null);
+      const sub = counted.reduce((total,e) => total + e.amount, 0);
+      return "<div><span>" + label + " (" + counted.length + " counted)</span><span>" + cedis(sub) + "</span></div>";
+    }).join("");
+  }
+  $("#deleteBtn").textContent = r.spread ? "Delete both pages" : "Delete this page";
+  $("#secondLabel").textContent = r.spread ? "Double-check both pages in one photo" : (r.stats.photos || 1) > 1 ? "Add another photo of this page" : "Double-check with a second photo";
   renderCheck(); renderAll(); updateCash(); fillCrops();
 }
 
@@ -661,7 +716,7 @@ function renderCheck() {
     const chips = alts.slice(0, 4).map((a, j) =>
       `<button data-act="pick" data-id="${esc(e.id)}" data-amount="${a.amount}" class="${j === 0 ? "best" : ""}">${amt(a.amount)}<span class="reason">${esc(shortReason(a.reason))}</span></button>`).join("");
     return `<div class="card ${i === 0 ? "current" : ""}" id="card-${esc(e.id)}">
-      <div class="meta"><span>Column ${e.column} · line ${e.row}</span><span>${i + 1} of ${list.length}</span></div>
+      <div class="meta"><span>${e.side === "left" ? "Left / " : e.side === "right" ? "Right / " : ""}Column ${e.column} · line ${e.row}</span><span>${i + 1} of ${list.length}</span></div>
       ${e.bbox ? `<img class="crop" data-crop="${esc(e.id)}" alt="Photo of this line">` : ""}
       <div class="name">${esc(e.item)}${e.qty > 1 ? ` <span class="muted">(${e.qty})</span>` : ""}</div>
       <div class="why">${esc(e.reasons.join(" · ") || "please check")}${e.raw_amount ? ` <span class="muted">(read “${esc(e.raw_amount)}”)</span>` : ""}</div>
@@ -678,8 +733,9 @@ function renderAll() {
   let html = "";
   for (const [c, list] of Object.entries(cols)) {
     const counted = list.filter(e => e.status !== "excluded" && e.amount != null).length;
+    const sideName = list[0].side === "right" ? "Right / " : list[0].side === "left" ? "Left / " : "";
     const sub = list.filter((e) => e.status !== "excluded").reduce((a, e) => a + (e.amount || 0), 0);
-    html += `<div class="col-head"><span>${c === "0" ? "Added by hand" : "Column " + c} (${counted} counted)</span><span>${amt(sub)}</span></div>`;
+    html += `<div class="col-head"><span>${c === "0" ? "Added by hand" : sideName + "Column " + c} (${counted} counted)</span><span>${amt(sub)}</span></div>`;
     html += list.map((e) => `<button class="line ${e.status}" data-act="edit" data-id="${esc(e.id)}">
       <span class="n">${e.row}</span><span class="item">${esc(e.item)}</span><span class="q">${e.qty > 1 ? `(${e.qty})` : ""}</span>
       <span class="amt">${amt(e.amount)}</span><span>${e.status === "check" ? '<b class="st-check" aria-label="to check">!</b>' : e.status === "excluded" ? "–" : !verified(e) ? '<span aria-label="auto-read">~</span>' : '<b class="st-ok" aria-label="checked"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"/></svg></b>'}</span></button>`).join("");
@@ -797,7 +853,7 @@ $("#dateInput").addEventListener("change", async (ev) => {
   const r = scan.result, oldDate = r.date, oldWarnings = r.warnings;
   await commit(() => {
     r.date = { ...r.date, value: ev.target.value, source: "user" };
-    r.warnings = r.warnings.filter((w) => w.code !== "no_date");
+    r.warnings = r.warnings.filter((w) => w.code !== "no_date" && w.code !== "spread_date");
   }, () => { r.date = oldDate; r.warnings = oldWarnings; });
 });
 
@@ -815,7 +871,7 @@ $("#cashInput").addEventListener("input", updateCash);
 // ---- Delete a page (a bad photo, or one scanned twice)
 $("#deleteBtn").addEventListener("click", async () => {
   const s = scan;
-  if (!s || s.deleting || !confirm("Delete this page and its photo from this phone?")) return;
+  if (!s || s.deleting || !confirm(s.result.spread ? "Delete both pages and their shared photo from this phone?" : "Delete this page and its photo from this phone?")) return;
   s.deleting = true;                          // no more edits to this page
   const gen = navGen;
   try { await serial(() => deleteScan(s.id)); } catch (e) { s.deleting = false; toast("Could not delete: " + e.message, 4000); return; }
@@ -830,6 +886,8 @@ let saving = false;
 $("#saveBtn").addEventListener("click", async () => {
   if (saving || !scan || scan.deleting) return;
   if (toCheck().some(e => e.amount == null)) { tab = "check"; render(); toast("Enter the missing amounts or mark them as not a sale before saving.", 4500); return; }
+  if (scan.result.spread && scan.result.warnings.some(w => w.code === "spread_date" || w.code === "empty_side") &&
+      !confirm("Check the page warnings. Save both sides together under " + fmtDate(scan.result.date.value) + "?")) return;
   const n = toCheck().length;
   if (n && !confirm(`${n} line${n > 1 ? "s" : ""} not checked yet. Save anyway?`)) { tab = "check"; render(); return; }
   saving = true; $("#saveBtn").disabled = true;
@@ -860,10 +918,10 @@ $("#saveBtn").addEventListener("click", async () => {
   $("#savedTotal").textContent = (sum.unchecked ? "Estimate " : "") + cedis(sum.total);
   const corrected = r.entries.filter((e) => e.status === "corrected").length, excl = r.entries.filter((e) => e.status === "excluded").length;
   $("#savedNote").textContent = (pageOnly ? "This page only: the day's other pages could not be loaded, so this is not the day total. " : "")
-    + (scans.length > 1 ? `Day total of ${scans.length} pages (this page ${cedis(r.total)}). ` : "")
+    + (sum.pages > 1 ? `Day total of ${sum.pages} pages (this scan ${cedis(r.total)}). ` : "")
     + `${r.entries.length} lines · ${corrected} corrected · ${excl} not a sale${n ? ` · ${n} unchecked` : ""}`;
   setCsvLink($("#csvLink"), day, scans, pageOnly);
-  savedDay = { day, unchecked: sum.unchecked, total: sum.total, pages: scans.length, pageOnly };
+  savedDay = { day, unchecked: sum.unchecked, total: sum.total, pages: sum.pages, pageOnly };
   if (gen === navGen && scan === s) show("saved", "replace");
   else toast("Saved");
 });
@@ -872,6 +930,7 @@ let savedDay = null;
 const dayScans = async (day) => (await allScans()).filter((s) => s.confirmed && s.result.date.value === day).sort((a, b) => (a.id < b.id ? -1 : 1));
 const summarise = (scans) => ({
   total: scans.reduce((a, s) => a + s.result.total, 0),
+  pages: scans.reduce((n, s) => n + (s.result.spread ? 2 : 1), 0),
   unchecked: scans.reduce((a, s) => a + unreviewed(s), 0),
 });
 

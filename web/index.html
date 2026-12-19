@@ -19,9 +19,9 @@
     <header class="bar"><h1 class="brand"><svg aria-hidden="true" viewBox="0 0 32 32"><path d="M4 4h24v24H4zM19 4v19M4 11h24M4 17h24M4 23h24"/></svg>Account Scanner</h1></header>
     <div class="hero">
       <div class="register"><h2>Sales book</h2><span id="today" class="muted"></span></div>
-      <p>Photograph one page to total your sales. Include the date.</p>
+      <p>Scan one page, or turn your phone sideways to fit two pages from the same day. Include the date once.</p>
     <label class="btn primary big" id="scanBtn">
-      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 7h5l2-3h6l2 3h5v13H2z M16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0"/></svg> Scan a page
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 7h5l2-3h6l2 3h5v13H2z M16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0"/></svg> Scan sales book
       <input type="file" accept="image/*" capture="environment" id="cameraInput" class="file">
     </label>
     <label class="btn outline">
@@ -51,7 +51,7 @@
   <!-- 2. First-run explanation (shown before the phone asks for the camera) -->
   <section class="screen" data-screen="intro">
     <header class="bar"><h1>Before you start</h1></header>
-    <p class="lead">Account Scanner uses your camera to photograph one page of the sales book.</p>
+    <p class="lead">Account Scanner uses your camera to photograph one or two pages of the sales book.</p>
     <ul class="ticks">
       <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 7h5l2-3h6l2 3h5v13H2z M16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0"/></svg>If your phone asks for camera access, tap <b>Allow</b>.</li>
       <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 10h14v11H5z M8 10V7a4 4 0 0 1 8 0v3 M12 14v3"/></svg>The photo is read on this phone. Nothing is uploaded.</li>
@@ -61,7 +61,7 @@
       <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 8V3h5m8 0h5v5m0 8v5h-5m-8 0H3v-5M7 12h10"/></svg>Whole page in view, date visible</li>
       <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></svg>Good daylight, no shadow, no flash glare</li>
       <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18v10H3z M7 20h10M17 11h.1"/></svg>Phone held flat above the page</li>
-      <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 2h10l4 4v16H5zM9 10h6m-6 5h6"/></svg>Only one page in the photo</li>
+      <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 2h10l4 4v16H5zM9 10h6m-6 5h6"/></svg>For two pages, keep the centre fold straight and both outer edges visible</li>
       <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 3q0 8 7 9-7 1-7 9-1-8-7-9 6-1 7-9M18 2v6m-3-3h6"/></svg>Wipe the camera lens</li>
     </ul>
     <label class="btn primary big">
@@ -74,7 +74,13 @@
   <!-- 3. Photo review -->
   <section class="screen" data-screen="review">
     <header class="bar"><h1 id="reviewTitle">Check the photo</h1></header>
+    <label class="spreadChoice"><input id="twoPages" type="checkbox"> Two pages, same date</label>
     <canvas id="preview" class="preview"></canvas>
+    <div id="foldControls" hidden>
+      <label for="fold">Move the line to the fold between the pages</label>
+      <input id="fold" type="range" min="30" max="70" value="50" step="0.5">
+      <p class="muted small">Both pages share one date. A single page with two columns can stay in one-page mode.</p>
+    </div>
     <ul class="checks" aria-live="polite" id="checks"></ul>
     <div class="row2">
       <button class="btn outline" id="retakeBtn">Retake</button>
@@ -114,6 +120,7 @@
         <button role="tab" id="tabAll" aria-selected="false">All (<span id="nAll">0</span>)</button>
       </div>
     </div>
+    <div id="spreadSummary" hidden></div>
     <div id="warnings"></div>
     <button class="btn outline" id="reviewAll" hidden>Review remaining lines</button>
     <div id="checkList"></div>
@@ -123,7 +130,7 @@
         <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 7h5l2-3h6l2 3h5v13H2z M16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0"/></svg> <span id="secondLabel">Double-check with a second photo</span>
         <input type="file" accept="image/*" capture="environment" id="secondInput" class="file">
       </label>
-      <p class="muted small">Photograph the same page again, from a slightly different angle. Any line the two photos read differently goes to “To check”.</p>
+      <p class="muted small">Photograph the same page or pair of pages again, from a slightly different angle. Any line the two photos read differently goes to “To check”.</p>
     </div>
     <div class="cash">
       <label>Cash at hand (optional) <input type="text" inputmode="decimal" id="cashInput" placeholder="0"></label>

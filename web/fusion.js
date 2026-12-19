@@ -103,7 +103,10 @@ function offer(alts, amount, reason) {
 export function mergeResults(a, b) {
   const nPhoto = (a.stats?.photos || 1) + 1;
   const ordered = (r) => [...r.entries].filter((e) => e.status !== "added").sort((x, y) => x.column - y.column || x.row - y.row);
-  const pairs = alignLines(ordered(a), ordered(b));
+  if (!!a.spread !== !!b.spread) throw new Error("Photograph the same number of pages for a double-check.");
+  const pairs = a.spread ? ["left", "right"].flatMap(side =>
+    alignLines(ordered(a).filter(e => e.side === side), ordered(b).filter(e => e.side === side))
+  ) : alignLines(ordered(a), ordered(b));
   const map = pointMapper(pairs);
   const added = a.entries.filter((e) => e.status === "added");
   const addedLeft = [...added];          // hand-added lines a new photo line may turn out to be
@@ -147,13 +150,14 @@ export function mergeResults(a, b) {
     if (dup >= 0) { addedLeft.splice(dup, 1); return; }
     // placed in the first photo's column, cut from the first photo
     onlySecond++;
-    const next = pairs.slice(k + 1).find(([x]) => x)?.[0];
+    const next = pairs.slice(k + 1).find(([x]) => x && x.side === eb.side)?.[0];
+    const fallback = a.spread ? (eb.side === "left" ? 1 : a.spread.rightStart) : (lastCol ?? next?.column ?? eb.column);
     let bbox = null;
     if (map && eb.bbox) {
       const c = [map([eb.bbox[0], eb.bbox[1]]), map([eb.bbox[2], eb.bbox[3]]), map([eb.bbox[0], eb.bbox[3]]), map([eb.bbox[2], eb.bbox[1]])];
       bbox = [Math.min(...c.map((p) => p[0])), Math.min(...c.map((p) => p[1])), Math.max(...c.map((p) => p[0])), Math.max(...c.map((p) => p[1]))].map(Math.round);
     }
-    entries.push({ ...eb, id: `p${nPhoto}-${eb.id}`, column: colOf.get(eb.column) ?? lastCol ?? next?.column ?? eb.column,
+    entries.push({ ...eb, id: `p${nPhoto}-${eb.id}`, column: colOf.get(eb.column) ?? fallback,
       status: "check", reasons: ["found only in the second photo", ...eb.reasons],
       alternatives: [...eb.alternatives], bbox, spot: null });
   });
@@ -184,4 +188,35 @@ export function mergeResults(a, b) {
   const stats = { ...a.stats, photos: nPhoto, lines: numbered.length, to_check: numbered.filter((e) => e.status === "check").length,
     differ, only_second: onlySecond, only_first: onlyFirst };
   return { ...a, date, entries: numbered, warnings, total, stats };
+}
+
+// Two adjacent pages are separate sales, even when their text and prices match.
+// Keep one photograph for storage and move all right-side crops into its coordinates.
+export function joinSpread(left, right, split) {
+  const pageDate = d => d?.source?.startsWith("page");
+  const date = pageDate(left.date) ? left.date : pageDate(right.date) ? right.date : left.date || right.date;
+  const conflict = pageDate(left.date) && pageDate(right.date) && left.date.value !== right.date.value;
+  const offset = Math.max(1, ...left.entries.concat(left.specials).map(e => e.column));
+  const move = (e, side) => {
+    const dx = side === "right" ? split : 0;
+    const column = e.column + (side === "right" ? offset : 0);
+    return {...e, side, column, id: "c" + column + "r" + e.row,
+      bbox: e.bbox?.map((v,i) => i % 2 ? v : v + dx) ?? null,
+      spot: e.spot?.map(([x,y]) => [x + dx,y]) ?? null};
+  };
+  const combine = key => [...left[key].map(e => move(e,"left")), ...right[key].map(e => move(e,"right"))];
+  const entries = combine("entries");
+  const warnings = [];
+  for (const [name, r] of [["Left",left],["Right",right]]) {
+    if (!r.entries.length) warnings.push({code:"empty_side", severity:"warn", message:name + " page has no detected sales. Check the fold and retake if needed."});
+    for (const w of r.warnings) {
+      if (w.code === "no_date" && (pageDate(date) || name === "Right")) continue;
+      warnings.push({...w, message:name + " page: " + w.message});
+    }
+  }
+  if (conflict) warnings.push({code:"spread_date", severity:"warn",
+    message:"Dates differ (" + left.date.value + " and " + right.date.value + "). Check the date before saving both pages together."});
+  return {spread:{split,rightStart:offset + 1}, date, warnings, entries, specials:combine("specials"),
+    total:Math.round((left.total + right.total)*100)/100,
+    stats:{lines:entries.length,to_check:entries.filter(e => e.status === "check").length}};
 }

@@ -88,11 +88,13 @@ export function checkScan(scan) {
 export function dayCSV(day, scans) {
   const rows = [["date", "page", "column", "row", "item", "qty", "amount", "status", "ocr_reading", "flag_reason"]];
   let total = 0;
-  scans.forEach((s, i) => {
+  let page = 1;
+  scans.forEach(s => {
     for (const e of s.result.entries) {
       if (e.status !== "excluded" && e.amount != null) total += e.amount;
-      rows.push([day, i + 1, e.column, e.row, e.item, e.qty ?? "", e.amount == null ? "" : e.amount.toFixed(2), e.status === "ok" && !verified(e) ? "auto-read" : e.status, e.raw_amount ?? "", e.reasons.join("; ")]);
+      rows.push([day, page + (e.side === "right" ? 1 : 0), e.column, e.row, e.item, e.qty ?? "", e.amount == null ? "" : e.amount.toFixed(2), e.status === "ok" && !verified(e) ? "auto-read" : e.status, e.raw_amount ?? "", e.reasons.join("; ")]);
     }
+    page += s.result.spread ? 2 : 1;
   });
   rows.push([day, "", "", "", "TOTAL", "", total.toFixed(2), scans.some(unreviewed) ? "estimate" : "verified", "", ""]);
   return rows.map((r) => r.map(csvCell).join(",")).join("\r\n") + "\r\n";
