@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#ffffff">
+<title>System A</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<main id="app">
+
+  <!-- 1. Start -->
+  <section class="screen" data-screen="start">
+    <header class="bar"><h1>System A</h1><span class="muted" id="today"></span></header>
+    <p class="lead">Take a photo of a page of the sales book. System A reads it and adds up the day.</p>
+    <label class="btn primary big" id="scanBtn">
+      <span aria-hidden="true">📷</span> Scan a page
+      <input type="file" accept="image/*" capture="environment" id="cameraInput" hidden>
+    </label>
+    <label class="btn outline">
+      <span aria-hidden="true">🖼</span> Choose a photo already taken
+      <input type="file" accept="image/*" id="galleryInput" hidden>
+    </label>
+    <p class="hint">Fit the whole page in the photo, with the date at the top.</p>
+    <h2 class="section">Recent days</h2>
+    <ul class="days" id="days"><li class="muted">Nothing saved yet.</li></ul>
+    <footer class="foot">🔒 Photos stay on this laptop</footer>
+  </section>
+
+  <!-- 2. First-run explanation (shown before the phone asks for the camera) -->
+  <section class="screen" data-screen="intro">
+    <header class="bar"><h1>Before you start</h1></header>
+    <p class="lead">System A uses your camera to photograph one page of the sales book.</p>
+    <ul class="ticks">
+      <li>Your phone may ask <b>“Allow Chrome to take pictures?”</b>. Tap <b>Allow</b>.</li>
+      <li>The photo goes only to the laptop in this shop.</li>
+    </ul>
+    <h2 class="section">For a good photo</h2>
+    <ul class="ticks">
+      <li>Whole page in view, date visible</li>
+      <li>Good daylight, no shadow, no flash glare</li>
+      <li>Phone held flat above the page</li>
+      <li>Only one page in the photo</li>
+      <li>Wipe the camera lens</li>
+    </ul>
+    <label class="btn primary big">
+      OK, open camera
+      <input type="file" accept="image/*" capture="environment" id="introCameraInput" hidden>
+    </label>
+    <button class="btn link" data-go="start">Back</button>
+  </section>
+
+  <!-- 3. Photo review -->
+  <section class="screen" data-screen="review">
+    <header class="bar"><h1>Check the photo</h1></header>
+    <canvas id="preview" class="preview"></canvas>
+    <ul class="checks" id="checks"></ul>
+    <div class="row2">
+      <button class="btn outline" id="retakeBtn">Retake</button>
+      <button class="btn primary" id="usePhotoBtn">Use photo →</button>
+    </div>
+  </section>
+
+  <!-- 4. Reading -->
+  <section class="screen" data-screen="reading">
+    <header class="bar"><h1>Reading the page…</h1></header>
+    <div class="scanwrap"><canvas id="readingThumb" class="preview"></canvas><div class="sweep"></div></div>
+    <ol class="steps" id="steps">
+      <li data-stage="upload">Sending photo</li>
+      <li data-stage="straighten">Preparing page</li>
+      <li data-stage="reading">Reading lines</li>
+      <li data-stage="totals">Adding up</li>
+    </ol>
+    <div class="progress"><div id="progressBar"></div></div>
+    <p class="hint" id="readingNote">This takes about 15 seconds.</p>
+  </section>
+
+  <!-- 5. Results & correction -->
+  <section class="screen" data-screen="results">
+    <div class="sticky">
+      <div class="dateline">
+        <button class="chip" id="dateChip">—</button>
+        <span class="muted small" id="dateSource"></span>
+        <input type="date" id="dateInput" hidden>
+      </div>
+      <div class="totalbox">
+        <div class="total-label">TOTAL</div>
+        <div class="total" id="total">GH₵ 0.00</div>
+        <div class="small" id="totalNote"></div>
+      </div>
+      <div class="tabs" role="tablist">
+        <button role="tab" id="tabCheck" aria-selected="true">To check (<span id="nCheck">0</span>)</button>
+        <button role="tab" id="tabAll" aria-selected="false">All (<span id="nAll">0</span>)</button>
+      </div>
+    </div>
+    <div id="warnings"></div>
+    <div id="checkList"></div>
+    <div id="allList" hidden></div>
+    <div class="cash">
+      <label>Cash at hand (optional) <input type="text" inputmode="numeric" id="cashInput" placeholder="0"></label>
+      <span id="cashDiff" class="small"></span>
+    </div>
+    <div class="bottombar"><button class="btn primary big" id="saveBtn">Confirm &amp; save</button></div>
+  </section>
+
+  <!-- 6. Saved -->
+  <section class="screen" data-screen="saved">
+    <div class="done">✓</div>
+    <h1 class="center" id="savedTitle">Saved</h1>
+    <p class="center total" id="savedTotal"></p>
+    <p class="center muted" id="savedNote"></p>
+    <a class="btn primary big" id="csvLink" download>⬇ Download CSV</a>
+    <button class="btn outline" id="copyTotalBtn">Copy total as text</button>
+    <button class="btn outline" data-go="start">Scan another day</button>
+  </section>
+
+  <!-- Error / not connected -->
+  <section class="screen" data-screen="error">
+    <header class="bar"><h1>Something went wrong</h1></header>
+    <p class="lead" id="errorText"></p>
+    <button class="btn primary big" data-go="start">Back to start</button>
+  </section>
+</main>
+
+<!-- Edit sheet -->
+<div class="sheet" id="sheet" hidden>
+  <div class="sheet-body">
+    <img id="sheetCrop" alt="This line in the photo" class="crop">
+    <label>Item <input type="text" id="sheetItem" autocomplete="off"></label>
+    <div class="row2">
+      <label>Qty <input type="text" inputmode="numeric" pattern="[0-9]*" id="sheetQty"></label>
+      <label>Amount <span class="amountfield"><input type="text" inputmode="numeric" pattern="[0-9]*" id="sheetAmount"><span>.00</span></span></label>
+    </div>
+    <div class="row2">
+      <button class="btn outline" id="sheetCancel">Cancel</button>
+      <button class="btn primary" id="sheetSave">Save line</button>
+    </div>
+    <button class="btn link danger" id="sheetExclude">Not a sale (leave out of total)</button>
+  </div>
+</div>
+<div class="toast" id="toast" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
