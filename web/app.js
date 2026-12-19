@@ -1,7 +1,7 @@
 // Account Scanner, hosted version: everything runs on the phone.
 // The photo is read in the browser (ocr.js + engine.js); saved days and the price
 // book live in this browser's storage. Nothing is uploaded anywhere.
-import { createOCR, cropAmount, pixelsOf, pageLighting } from "./ocr.js";
+import { createOCR, cropAmount, pixelsOf, pageLighting, possibleStrike } from "./ocr.js";
 import { analyse, readingSpots, PriceBook } from "./engine.js";
 import { mergeResults } from "./fusion.js";
 import { checkScan, roundMoney, excessive, moneyInput, dayCSV, verified, unreviewed } from "./format.js";
@@ -457,6 +457,14 @@ async function readPhoto(file, q, page, into = null) {
       catch (e) { console.warn("amount reader failed; using the first reading only", e); }
     }
     const result = analyse(res.tokens, res.width, res.height, { takenAt, book: await priceBook(into), second });
+    try {
+      const ctx = page.getContext("2d");
+      for (const e of result.entries) {
+        if (possibleStrike(ctx, e)) e.strike = true;
+      }
+    } catch {
+      result.warnings.push({code: "strike", severity: "warn", message: "Check for crossed-out lines manually."});
+    }
     if (!second || res.stats.retryFailed) result.warnings.push({
       code: "limited_read", severity: "warning",
       message: "Some reading checks were unavailable. Review the figures against the photo before saving."
@@ -594,6 +602,10 @@ function render() {
     const omitted = toCheck().filter(e => e.amount == null).map(e => "Column " + e.column + ", line " + e.row + " (" + e.item + ")");
     $("#warnings").insertAdjacentHTML("afterbegin", '<div class="warn">Left out of this total: ' + esc(omitted.join(" / ")) + '</div>');
   }
+  for (const e of entries().filter(e => e.status === "excluded")) {
+    $("#warnings").insertAdjacentHTML("beforeend", `<div class="warn">Excluded: column ${e.column}, line ${e.row} &middot; ${esc(e.item)} ${amt(e.amount)}
+      <button class="btn link" data-act="restore" data-id="${esc(e.id)}">Restore to review</button></div>`);
+  }
   $("#saveBtn").textContent = scan.confirmed ? "Save changes" : "Confirm & save";
   $("#secondLabel").textContent = (r.stats.photos || 1) > 1 ? "Add another photo of this page" : "Double-check with a second photo";
   renderCheck(); renderAll(); updateCash(); fillCrops();
@@ -604,6 +616,15 @@ function cropUrl(e) {
   if (!e.bbox || !pageBitmap) return Promise.resolve("");
   if (cropCache.has(e.id)) return cropCache.get(e.id);   // done, or still being cut
   let [x0, y0, x1, y1] = e.bbox;
+  // A vertical fragment from the facing page can make the box many rows tall.
+  if (e.strike && e.spot) {
+    const ys = e.spot.map(p => p[1]);
+    const h = Math.max(...ys) - Math.min(...ys);
+    if (h > 0 && y1 - y0 > 2 * h) {
+      y0 = Math.floor(Math.min(...ys) - h * 0.25);
+      y1 = Math.ceil(Math.max(...ys) + h * 0.25);
+    }
+  }
   const same = entries().filter((x) => x.bbox && x.column === e.column).map((x) => x.bbox);
   if (same.length) {   // widen to the whole column so name, qty and amount are all in view
     const k = Math.floor(same.length / 10);
@@ -680,8 +701,18 @@ document.addEventListener("click", async (ev) => {
   if (!scan || current() !== "results") return;
   const id = el.dataset.id;
   const e = entries().find((x) => x.id === id);
-  if (act === "pick") await saveEntry(e, { amount: +el.dataset.amount, status: +el.dataset.amount === e.amount ? "ok" : "corrected" }, true);
-  else if (act === "exclude") await saveEntry(e, { status: "excluded" }, true);
+  if (act === "restore" && e?.status === "excluded") {
+    tab = "check";
+    await saveEntry(e, {status:"check"}, true);
+  } else if (act === "pick" && e?.status === "check") {
+    if (e.qty >= 10) {
+      openSheet(e);
+      $("#sheetAmount").value = el.dataset.amount;
+      toast("Check the quantity and save the line.", 3500);
+      return;
+    }
+    await saveEntry(e, { amount: +el.dataset.amount, status: +el.dataset.amount === e.amount ? "ok" : "corrected" }, true);
+  } else if (act === "exclude") await saveEntry(e, { status: "excluded" }, true);
   else if (act === "skip") document.getElementById("card-" + id)?.nextElementSibling?.scrollIntoView({ behavior: "smooth", block: "center" });
   else if (act === "edit") openSheet(e);
   else if (act === "add") openSheet(null);
@@ -705,9 +736,10 @@ async function commit(change, undo) {
   return s.result.total - before;
 }
 async function saveEntry(e, change, next) {
+  if (change.status === "excluded" && !confirm("Leave " + e.item + " (" + amt(e.amount ?? e.held) + ") out of the total? Column " + e.column + ", line " + e.row)) return;
   if (change.amount != null && excessive(change.amount, change.qty ?? e.qty) && !confirm("Confirm this large sale of " + cedis(change.amount) + "?")) return;
   const old = { ...e };
-  change.verified = change.status !== "excluded";
+  change.verified = ["ok", "corrected", "added"].includes(change.status);
   const diff = await commit(() => Object.assign(e, change), () => { for (const k of Object.keys(e)) delete e[k]; Object.assign(e, old); });
   if (diff == null) return;
   toast(diff ? `Total ${diff > 0 ? "+" : "−"}${amt(Math.abs(diff))}` : "Saved");
@@ -724,9 +756,14 @@ function openSheet(e) {
   const img = $("#sheetCrop");
   img.hidden = true;
   if (e && e.bbox) cropUrl(e).then((u) => { if (u && editing === e) { img.src = u; img.hidden = false; } });
-  $("#sheetExclude").hidden = !e;
+  $("#sheetExclude").hidden = !e || e.status === "excluded";
+  $("#sheetSave").textContent = e?.status === "excluded" ? "Restore sale" : "Save line";
   $("#sheet").hidden = false;
-  setTimeout(() => (e ? $("#sheetAmount") : $("#sheetItem")).focus(), 50);
+  setTimeout(() => {
+    if (editing !== e || $("#sheet").hidden) return;
+    if (e?.qty >= 10) { $("#sheetQty").focus(); $("#sheetQty").select(); }
+    else (e ? $("#sheetAmount") : $("#sheetItem")).focus();
+  }, 50);
 }
 function closeSheet() { $("#sheet").hidden = true; editing = null; }
 $("#sheetCancel").addEventListener("click", closeSheet);
@@ -738,6 +775,7 @@ $("#sheetSave").addEventListener("click", async () => {
   const qtyText = $("#sheetQty").value.trim();
   const qty = qtyText === "" ? null : /^\d{1,5}$/.test(qtyText) && +qtyText > 0 ? +qtyText : NaN;
   if (Number.isNaN(qty)) { toast("Qty is a whole number, like 2", 3000); return; }
+  if (qty >= 10 && !confirm("Confirm quantity " + qty + " for " + $("#sheetItem").value + " at a line total of " + cedis(amount) + "?")) return;
   const body = { item: $("#sheetItem").value.trim() || "?", qty, amount };
   const e = editing; closeSheet();
   if (e) { await saveEntry(e, { ...body, status: body.amount === e.amount && e.status === "ok" ? "ok" : "corrected" }); return; }

@@ -619,6 +619,8 @@ const GLUED_DASH_AMOUNT = /([A-Za-z)\]][0-9]?)[-?][ \t]*([0-9]{1,4}(?:[.:\-,][0-
 function parseFragmentRaw(tok) {
   let text = pyStrip(tok.text.replaceAll("（", "(").replaceAll("）", ")"));
   text = asciiOf(text);
+  // A torn-off decimal suffix can leave "Frytol(small)-5." attached to the item.
+  text = text.replace(/([A-Za-z)\]])[-\u2013\u2014](\d{1,4}\.)$/, "$1 -$2");
   text = text.replace(/([A-Za-z)\]])[-\u2013](?=[.,]50$)/, "$1 -");
   // "Rubber(2)-4.00", "Biscuits(1)—1.00": an amount joined to the name by a dash, no space
   // OCR can merge a name, digits from a quantity, and the price ("Ball001-1.00").
@@ -1090,7 +1092,16 @@ export function choose(line, book, second = null, own = null, saved = null) {
     return [sval, [{ amount: sval, reason: "found by looking again at the line" }], "check",
       ["amount found by looking again: please confirm"], pyRoundN(sconf, 2)];
   }
-  if (!line.amountRaw) return [null, [], "check", ["no amount found on this line"], 0.0];
+  if (!line.amountRaw) {
+    // A wider crop can recover the price at the page edge. Offer it for
+    // confirmation without counting money possibly belonging to another column.
+    const last = line.tokens?.at(-1);
+    const tail = /[-\u2013\u2014]\s*(\d{1,4}\.(?:00|50))$/.exec(last?.alt?.trim() || "");
+    if (tail && /[-\u2013\u2014]\s*\d*\.?$/.test(last.text.trim()) && Number(tail[1]) > 0)
+      return [null, [{amount:Number(tail[1]), reason:"wider photo crop"}], "check",
+        ["Possible price at the edge. Check the photo before including it."], 0];
+    return [null, [], "check", ["no amount found on this line"], 0.0];
+  }
   const reading = parseAmount(line.amountRaw);
   let cands = [...reading.candidates];
   const reasons = [...reading.notes];
@@ -1288,6 +1299,15 @@ export function choose(line, book, second = null, own = null, saved = null) {
     reasons.push("check whether the last 50 means pesewas");
     if (!ordered.some(c => c.value === cents))
       ordered.splice(1, 0, { value: cents, reason: "possible missing dot" });
+  }
+  if (/^\d+\.$/.test(line.amountRaw)) {
+    status = "check";
+    reasons.push("price ends at the dot, check the missing digits");
+  }
+  if (/^\d{2,5}1\.00$/.test(line.amountRaw) && written.value / qty > MAX_UNIT_PRICE) {
+    const shorter = Math.floor(written.value / 10);
+    if (shorter / qty <= MAX_UNIT_PRICE && !ordered.some(c => c.value === shorter))
+      ordered.splice(1, 0, {value: shorter, reason: "possible extra 1"});
   }
   const alts = ordered.slice(0, 4).map((c) => ({ amount: c.value, reason: c.reason }));
   return [best.value, alts, status, reasons, pyRoundN(confidence, 2)];

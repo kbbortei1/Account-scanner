@@ -123,6 +123,7 @@ export function mergeResults(a, b) {
     }
     if (ea && eb) {
       const e = { ...ea, reasons: [...ea.reasons], alternatives: [...ea.alternatives] };
+      if (eb.strike) e.strike = true;
       if (eb.amount !== ea.amount) {
         differ++;
         e.status = "check";

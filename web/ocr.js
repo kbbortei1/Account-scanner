@@ -117,7 +117,8 @@ export async function createOCR({ base = "./", onProgress = () => {}, preferGPU 
     const again = new Map();
     if (twice) {
       const ids = results.flatMap(([text, score], i) =>
-        score >= TEXT_SCORE && /[0-9].*[0-9]/.test(text) ? [i] : []);
+        score >= TEXT_SCORE && (/[0-9].*[0-9]/.test(text) ||
+          /[a-z].*[-\u2013\u2014]\s*\d*\.?$/i.test(text.trim())) ? [i] : []);
       try {
         const extra = await recognise(ids.map(i => ({ ...cropInfo(grow(boxes[i].points)), enhance: true })), rgba, w, h, stats,
           p => progress("read", 0.65 + 0.3 * p));
@@ -680,4 +681,42 @@ function ctcDecode(data, k, T, C, keys) {
     prev = best;
   }
   return [text, n ? sum / n : 0];
+}
+
+// Search for a continuous dark pen stroke through both the name and the price.
+// Compare with nearby paper so a light notebook ruling is insufficient.
+export function possibleStrike(ctx, entry) {
+  const q = entry.spot;
+  if (!q || !entry.bbox || !entry.raw_amount) return false;
+  const [x0, , x1] = entry.bbox;
+  const h = Math.abs(q[2][1] + q[3][1] - q[0][1] - q[1][1]) / 2;
+  const w = x1 - x0;
+  if (h < 10 || w < 3 * h) return false;
+  const cy = q.reduce((s, p) => s + p[1], 0) / 4;
+  const top = Math.floor(cy - h * 1.5);
+  const pixels = ctx.getImageData(x0, top, w, Math.ceil(3 * h)).data;
+  const sample = (x, y) => pixels[4 * (Math.round(y) * w + x) + 1];
+  const n = 80, pad = Math.max(1, Math.round(h * 0.03));
+  const xs = Array.from({length:n}, (_,i) => Math.floor(w * (0.08 + i * 0.84 / n)));
+  const paper = xs.map(x => {
+    let light = 0;
+    for (let y = 0; y < 3*h; y += 3) light = Math.max(light, sample(x,y) || 0);
+    return light;
+  });
+  for (let dy = -0.7*h; dy <= 0.71*h; dy += pad * 2) {
+    for (let base = cy - top - 0.26*h; base <= cy - top + 0.26*h; base += pad) {
+      let misses = 0, gap = 0;
+      for (let i = 0; i < n; i++) {
+        const x = xs[i], y = base + dy * (x/w - 0.8);
+        let ink = false;
+        for (let k = -pad; k <= pad; k++) {
+          if (sample(x,y+k) < paper[i] * 0.62) { ink = true; break; }
+        }
+        if (ink) gap = 0;
+        else if (++misses > 11 || ++gap > 7) break;
+        if (i === n-1) return true;
+      }
+    }
+  }
+  return false;
 }

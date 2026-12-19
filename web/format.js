@@ -38,6 +38,18 @@ export function checkScan(scan) {
   let cents = 0;
   for (const e of r.entries) {
     if (e.status === "excluded") continue;
+    if (e.strike && !verified(e)) {
+      e.status = "check";
+      if (e.amount != null) {
+        e.held = e.amount;
+        if (!e.alternatives.some(a => a.amount === e.amount))
+          e.alternatives.unshift({amount:e.amount, reason:"include sale"});
+        e.amount = null;
+      }
+      const message = "Possible crossed-out sale. Left out until you confirm the price or choose Not a sale.";
+      if (!e.reasons.includes(message)) e.reasons.unshift(message);
+      continue;
+    }
     const half = halfCedi(e.raw_amount);
     if (!verified(e) && half !== null && !excessive(half, e.qty) && e.amount !== half) {
       // Restore legacy drafts that zeroed the pesewas or omitted the entire sale.
