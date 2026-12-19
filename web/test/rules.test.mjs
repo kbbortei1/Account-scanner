@@ -94,3 +94,11 @@ test("a date with one slash read as 1", async () => {
     assert.equal(d.source, "page");
   }
 });
+
+test("digits in a product name cannot become part of the price after a dash", () => {
+  for (const text of ["Ball001-1.00", "Ball001-1.50", "Soap123-4.00"]) {
+    const f = parseFragment(tok(text));
+    assert.equal(f.item, text.split("-")[0]);
+    assert.equal(f.amountRaw, text.split("-")[1]);
+  }
+});

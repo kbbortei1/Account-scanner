@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { wholeAmount, csvCell, dayCSV } from "../format.js";
+import { checkScan, moneyInput, wholeAmount, csvCell, dayCSV } from "../format.js";
 
 test("typed amounts are whole cedis", () => {
   assert.equal(wholeAmount("125"), 125);
@@ -42,4 +42,35 @@ test("automatic readings stay estimates until the owner confirms them", () => {
   assert.match(csv(), /TOTAL,,4[.]00,verified/);
   e.status = "check";
   assert.match(csv(), /TOTAL,,4[.]00,estimate/);
+});
+
+test("old Balloon misread is held once and offers only the price after the dash", () => {
+  const e = { amount: 811001, raw_amount: "Ball001-1.00", status: "check", alternatives: [{amount:811001}], reasons: [] };
+  const s = { result: { stats: {}, total: 811451, entries: [e, {amount:450, qty:50, status:"ok"}] } };
+  checkScan(checkScan(s));
+  assert.equal(s.result.total, 450);
+  assert.deepEqual(e.alternatives.map(a => a.amount), [1]);
+  assert.equal(e.reasons.length, 1);
+  Object.assign(e, {amount:1, status:"corrected"});
+  assert.equal(checkScan(s).result.total, 451);
+});
+
+test("unconfirmed large amounts stay out even with a misread quantity", () => {
+  const e = { amount: 811001, qty:99999, status:"ok", reasons: [], alternatives: [] };
+  const s = {result:{stats:{},entries:[e]}};
+  assert.equal(checkScan(s).result.total, 0);
+  assert.equal(e.status, "check");
+  Object.assign(e, {amount:600, status:"corrected"});
+  assert.equal(checkScan(s).result.total, 600);
+});
+
+test("pesewas survive confirmation and export", () => {
+  const e = {amount:1, raw_amount:"1.50", status:"ok", reasons:[], alternatives:[]};
+  const s = {result:{stats:{},entries:[e]}};
+  assert.equal(checkScan(s).result.total, 0);
+  assert.equal(e.alternatives[0].amount, 1.5);
+  Object.assign(e, {amount:moneyInput("1.50"), status:"corrected"});
+  assert.equal(checkScan(s).result.total, 1.5);
+  assert.match(dayCSV("2026-12-19", [s]), /TOTAL,,1[.]50,verified/);
+  assert.equal(moneyInput("1.501"), null);
 });

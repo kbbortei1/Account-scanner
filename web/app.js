@@ -4,7 +4,7 @@
 import { createOCR, cropAmount, pixelsOf, pageLighting } from "./ocr.js";
 import { analyse, readingSpots, PriceBook } from "./engine.js";
 import { mergeResults } from "./fusion.js";
-import { wholeAmount, dayCSV, verified, unreviewed } from "./format.js";
+import { checkScan, roundMoney, excessive, moneyInput, dayCSV, verified, unreviewed } from "./format.js";
 
 const $ = (s) => document.querySelector(s);
 // Preferences are best-effort: a full or blocked localStorage must never stop a scan.
@@ -13,8 +13,8 @@ const store = {
   set: (k, v) => { try { localStorage.setItem("as." + k, JSON.stringify(v)); return true; } catch { return false; } },
   del: (k) => { try { localStorage.removeItem("as." + k); } catch {} },
 };
-const cedis = (n) => "GH₵ " + (n ?? 0).toLocaleString("en-GH") + ".00";
-const amt = (n) => (n == null ? "—" : n.toLocaleString("en-GH") + ".00");
+const cedis = (n) => "GH₵ " + (n ?? 0).toLocaleString("en-GH", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const amt = (n) => (n == null ? "—" : n.toLocaleString("en-GH", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const fmtDate = (iso) => new Date(iso + "T12:00").toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric" });
 
@@ -60,8 +60,8 @@ const updateScan = (s) => idb("scans", "readwrite", (tx) => {
   req.onsuccess = () => { if (req.result) st.put(s); else tx.abort(); };
   return req;
 }).then((found) => { if (!found) throw new Error("This page was deleted."); });
-const getScan = (id) => idb("scans", "readonly", (tx) => tx.objectStore("scans").get(id));
-const allScans = () => idb("scans", "readonly", (tx) => tx.objectStore("scans").getAll());
+const getScan = (id) => idb("scans", "readonly", (tx) => tx.objectStore("scans").get(id)).then(checkScan);
+const allScans = () => idb("scans", "readonly", (tx) => tx.objectStore("scans").getAll()).then(rows => rows.map(checkScan));
 const getPage = (id) => idb("pages", "readonly", (tx) => tx.objectStore("pages").get(id));
 // a new page: its photo and its results are stored together, or not at all
 const addScan = (s, blob) => idb(["scans", "pages"], "readwrite", (tx) => { tx.objectStore("pages").put(blob, s.id); return tx.objectStore("scans").put(s); });
@@ -85,7 +85,7 @@ async function priceBook(except = null) {
   const when = (s) => s.created || "";   // when the page was read: re-saving does not reorder
   for (const s of scans.filter((x) => x.confirmed && x.id !== except).sort((x, y) => (when(x) < when(y) ? -1 : when(x) > when(y) ? 1 : 0))) {
     for (const e of s.result.entries) {
-      if (verified(e) && e.amount && e.item && e.item !== "?") book.add(e.item, e.amount / (e.qty || 1));
+      if (verified(e) && Number.isInteger(e.amount) && e.amount && e.item && e.item !== "?") book.add(e.item, e.amount / (e.qty || 1));
     }
   }
   return book;
@@ -381,7 +381,7 @@ $("#exportBtn").addEventListener("click", async () => {
       // lines the owner saved as right (checked by eye or corrected by hand), where the
       // amount was actually seen: a guessed spot for a missing amount may show empty paper
       const lines = s.result.entries.filter((e) => e.spot && e.raw_amount != null && e.amount != null
-        && verified(e));
+        && verified(e) && Number.isInteger(e.amount));
       if (!lines.length) continue;
       let px;
       try {
@@ -473,6 +473,7 @@ async function readPhoto(file, q, page, into = null) {
         const s = await getScan(into);
         if (!s) return;
         s.result = mergeResults(s.result, result);
+        checkScan(s);
         await updateScan(s);
         merged = s;
         // the page open on screen is now this one, so a later edit saves the merged page
@@ -494,6 +495,7 @@ async function readPhoto(file, q, page, into = null) {
     const id = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14) + "-" + Math.random().toString(36).slice(2, 6);
     const blob = await toJpeg(page, 0.88);
     const s = { id, created: new Date().toISOString(), confirmed: false, result };
+    checkScan(s);
     await addScan(s, blob);
     store.set("openScan", id);
     bump(1);
@@ -560,11 +562,13 @@ $("#reviewAll").addEventListener("click", async () => {
   await commit(() => pending.forEach(e => { e.status = "check"; }),
                () => pending.forEach(e => { e.status = "ok"; }));
 });
-const toCheck = () => entries().filter((e) => e.status === "check");
+const held = e => e.status === "check" && e.amount == null && e.held != null;
+const toCheck = () => entries().filter(e => e.status === "check").sort((a, b) =>
+  Number(held(b)) - Number(held(a)) || (b.held || 0) - (a.held || 0));
 
 function recount() {
   const r = scan.result;
-  r.total = r.entries.filter((e) => e.status !== "excluded" && e.amount != null).reduce((a, e) => a + e.amount, 0);
+  checkScan(scan);
   r.stats.to_check = r.entries.filter((e) => e.status === "check").length;
   r.stats.lines = r.entries.length;
 }
@@ -577,8 +581,9 @@ function render() {
   $("#total").textContent = cedis(r.total);
   const auto = automatic().length;
   const checked = entries().filter(verified).reduce((sum, e) => sum + (e.amount || 0), 0);
-  $("#pageLabel").textContent = auto || nCheck ? "ESTIMATED TOTAL" : "TOTAL";
-  $("#totalNote").textContent = `Verified by you: ${cedis(checked)} | ${nCheck} to check | ${auto} auto-read`;
+  const missing = toCheck().filter(e => e.amount == null).length;
+  $("#pageLabel").textContent = missing ? "PARTIAL TOTAL" : auto || nCheck ? "ESTIMATED TOTAL" : "TOTAL";
+  $("#totalNote").textContent = `${missing ? missing + " omitted | " : ""}Verified by you: ${cedis(checked)} | ${nCheck} to check | ${auto} auto-read`;
   $("#reviewAll").hidden = !auto;
   $("#reviewAll").textContent = `Review ${auto} auto-read line${auto === 1 ? "" : "s"} against photo`;
   $("#nCheck").textContent = nCheck; $("#nAll").textContent = entries().length;
@@ -695,6 +700,7 @@ async function commit(change, undo) {
   return s.result.total - before;
 }
 async function saveEntry(e, change, next) {
+  if (change.amount != null && excessive(change.amount, change.qty ?? e.qty) && !confirm("Confirm this large sale of " + cedis(change.amount) + "?")) return;
   const old = { ...e };
   change.verified = change.status !== "excluded";
   const diff = await commit(() => Object.assign(e, change), () => { for (const k of Object.keys(e)) delete e[k]; Object.assign(e, old); });
@@ -722,14 +728,15 @@ $("#sheetCancel").addEventListener("click", closeSheet);
 $("#sheet").addEventListener("click", (ev) => { if (ev.target.id === "sheet") closeSheet(); });
 $("#sheetExclude").addEventListener("click", async () => { const e = editing; closeSheet(); if (e) await saveEntry(e, { status: "excluded" }); });
 $("#sheetSave").addEventListener("click", async () => {
-  const amount = wholeAmount($("#sheetAmount").value);
-  if (amount == null) { toast($("#sheetAmount").value.trim() ? "Amounts are whole cedis, like 45 or 45.00" : "Type the amount", 3000); return; }
+  const amount = moneyInput($("#sheetAmount").value);
+  if (amount == null) { toast($("#sheetAmount").value.trim() ? "Enter cedis, like 45 or 1.50" : "Type the amount", 3000); return; }
   const qtyText = $("#sheetQty").value.trim();
   const qty = qtyText === "" ? null : /^\d{1,5}$/.test(qtyText) && +qtyText > 0 ? +qtyText : NaN;
   if (Number.isNaN(qty)) { toast("Qty is a whole number, like 2", 3000); return; }
   const body = { item: $("#sheetItem").value.trim() || "?", qty, amount };
   const e = editing; closeSheet();
   if (e) { await saveEntry(e, { ...body, status: body.amount === e.amount && e.status === "ok" ? "ok" : "corrected" }); return; }
+  if (excessive(amount, qty) && !confirm("Confirm this large sale of " + cedis(amount) + "?")) return;
   const n = entries().filter((x) => x.id.startsWith("added")).length + 1;
   const line = { id: `added${n}`, column: 0, row: n, ...body, raw_amount: null, alternatives: [], status: "added",
     reasons: ["added by hand"], confidence: 1, bbox: null, special: null };
@@ -755,9 +762,9 @@ $("#dateInput").addEventListener("change", async (ev) => {
 function updateCash() {
   const text = $("#cashInput").value.trim();
   if (!text) { $("#cashDiff").textContent = ""; return; }
-  const v = wholeAmount(text);
-  if (v == null) { $("#cashDiff").textContent = "Type whole cedis, like 450"; return; }
-  const d = v - scan.result.total;
+  const v = moneyInput(text);
+  if (v == null) { $("#cashDiff").textContent = "Enter cedis, like 450.50"; return; }
+  const d = roundMoney(v - scan.result.total);
   $("#cashDiff").textContent = d === 0 ? "Matches the total" : `Difference: ${d > 0 ? "+" : "−"}${cedis(Math.abs(d))}`;
 }
 $("#cashInput").addEventListener("input", updateCash);
@@ -779,6 +786,7 @@ $("#deleteBtn").addEventListener("click", async () => {
 let saving = false;
 $("#saveBtn").addEventListener("click", async () => {
   if (saving || !scan || scan.deleting) return;
+  if (toCheck().some(e => e.amount == null)) { tab = "check"; render(); toast("Enter the missing amounts or mark them as not a sale before saving.", 4500); return; }
   const n = toCheck().length;
   if (n && !confirm(`${n} line${n > 1 ? "s" : ""} not checked yet. Save anyway?`)) { tab = "check"; render(); return; }
   saving = true; $("#saveBtn").disabled = true;

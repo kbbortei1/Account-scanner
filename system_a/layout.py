@@ -88,6 +88,7 @@ def parse_fragment(tok: Token) -> Fragment:
     """Split one OCR fragment into item words, quantity and amount."""
     text = _ascii(tok.text.replace("（", "(").replace("）", ")").strip())
     # "Rubber(2)-4.00", "Biscuits(1)—1.00": an amount joined to the name by a dash, no space
+    text = re.sub(r"([A-Za-z][0-9]{2,})[-\u2013\u2014](?=[0-9]{1,6}[.,:][0-9Oo]{1,2}$)", r"\1 -", text)
     text = _GLUED_DASH_AMOUNT.sub(r"\1 -\2", text)
     text = re.sub(r"([)\]}])(?=\d)", r"\1 ", text)
     # a word run into the amount: "Propa Coil10.00" is "Propa Coil" and 10.00, not 1110

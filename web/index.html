@@ -126,7 +126,7 @@
       <p class="muted small">Photograph the same page again, from a slightly different angle. Any line the two photos read differently goes to “To check”.</p>
     </div>
     <div class="cash">
-      <label>Cash at hand (optional) <input type="text" inputmode="numeric" id="cashInput" placeholder="0"></label>
+      <label>Cash at hand (optional) <input type="text" inputmode="decimal" id="cashInput" placeholder="0"></label>
       <span id="cashDiff" class="small"></span>
     </div>
     <button class="btn link danger" id="deleteBtn">Delete this page</button>
@@ -173,7 +173,7 @@
     <label>Item <input type="text" id="sheetItem" autocomplete="off"></label>
     <div class="row2">
       <label>Qty <input type="text" inputmode="numeric" pattern="[0-9]*" id="sheetQty"></label>
-      <label>Amount (GH₵) <span class="amountfield"><input type="text" inputmode="numeric" pattern="[0-9]*" id="sheetAmount"><span>.00</span></span></label>
+      <label>Amount (GH₵) <span class="amountfield"><input type="text" inputmode="decimal" id="sheetAmount" placeholder="0.00"></span></label>
     </div>
     <div class="row2">
       <button class="btn outline" id="sheetCancel">Cancel</button>

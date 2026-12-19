@@ -18,16 +18,60 @@ export function csvCell(v) {
 export const verified = e => ["corrected", "added"].includes(e.status) || (e.status === "ok" && e.verified === true);
 export const unreviewed = s => s.result.entries.filter(e => e.status !== "excluded" && !verified(e)).length;
 
+export function moneyInput(value) {
+  const parts = /^([\d,]+)(?:\.(\d{1,2}))?$/.exec(String(value).trim());
+  if (!parts) return null;
+  const units = wholeAmount(parts[1]);
+  if (units === null || units > 9999999) return null;
+  return (units * 100 + Number((parts[2] || "").padEnd(2, "0"))) / 100;
+}
+
+export const roundMoney = n => Math.round(n * 100) / 100;
+export const excessive = (amount, qty) => amount >= 500 || amount > 60 * (qty || 1);
+
+// Also run on legacy drafts and saved pages. Preserve the OCR evidence for review.
+export function checkScan(scan) {
+  if (!scan) return scan;
+  const r = scan.result;
+  let cents = 0;
+  for (const e of r.entries) {
+    if (e.status === "excluded") continue;
+    if (!verified(e) && e.amount != null) {
+      const decimal = /^(\d+)[.,](\d{2})$/.exec(e.raw_amount || "");
+      const fraction = decimal && Number(decimal[2]) > 0 && Number(decimal[1]) < 500;
+      if (excessive(e.amount, e.qty) || fraction) {
+        e.status = "check";
+        e.held = e.amount;
+        e.amount = null;
+        const reason = fraction ? "Check the pesewas" : "Unusually large amount";
+        e.reasons = [reason + ", left out of total until confirmed", ...e.reasons];
+        // Old scans may have converted an entire product name into digits.
+        const suffix = /[A-Za-z].*[-\u2013\u2014](\d{1,6}[.,]\d{2})$/.exec(e.raw_amount || "");
+        if (suffix) {
+          e.alternatives = [{ amount: Number(suffix[1].replace(",", ".")), reason: "price after dash" }];
+        } else if (fraction) {
+          const amount = Number(decimal[1] + "." + decimal[2]);
+          e.alternatives = [{ amount, reason: "with pesewas" }, ...e.alternatives.filter(a => a.amount !== amount)];
+        }
+      }
+    }
+    cents += Math.round((e.amount ?? 0) * 100);
+  }
+  r.total = cents / 100;
+  r.stats.to_check = r.entries.filter(e => e.status === "check").length;
+  return scan;
+}
+
 export function dayCSV(day, scans) {
   const rows = [["date", "page", "column", "row", "item", "qty", "amount", "status", "ocr_reading", "flag_reason"]];
   let total = 0;
   scans.forEach((s, i) => {
     for (const e of s.result.entries) {
       if (e.status !== "excluded" && e.amount != null) total += e.amount;
-      rows.push([day, i + 1, e.column, e.row, e.item, e.qty ?? "", e.amount == null ? "" : `${e.amount}.00`, e.status === "ok" && !verified(e) ? "auto-read" : e.status, e.raw_amount ?? "", e.reasons.join("; ")]);
+      rows.push([day, i + 1, e.column, e.row, e.item, e.qty ?? "", e.amount == null ? "" : e.amount.toFixed(2), e.status === "ok" && !verified(e) ? "auto-read" : e.status, e.raw_amount ?? "", e.reasons.join("; ")]);
     }
   });
-  rows.push([day, "", "", "", "TOTAL", "", `${total}.00`, scans.some(unreviewed) ? "estimate" : "verified", "", ""]);
+  rows.push([day, "", "", "", "TOTAL", "", total.toFixed(2), scans.some(unreviewed) ? "estimate" : "verified", "", ""]);
   return rows.map((r) => r.map(csvCell).join(",")).join("\r\n") + "\r\n";
 }
 

@@ -604,6 +604,8 @@ function parseFragmentRaw(tok) {
   let text = pyStrip(tok.text.replaceAll("（", "(").replaceAll("）", ")"));
   text = asciiOf(text);
   // "Rubber(2)-4.00", "Biscuits(1)—1.00": an amount joined to the name by a dash, no space
+  // OCR can merge a name, digits from a quantity, and the price ("Ball001-1.00").
+  text = text.replace(/([A-Za-z][0-9]{2,})[-\u2013\u2014](?=[0-9]{1,6}[.,:][0-9Oo]{1,2}$)/, "$1 -");
   text = text.replace(GLUED_DASH_AMOUNT, "$1 -$2").replace(/([)\]}])(?=\p{Nd})/gu, "$1 ");
   // a word run into the amount: "Propa Coil10.00" is "Propa Coil" and 10.00, not 1110
   text = text.replace(GLUED_WORD_AMOUNT, " ");
