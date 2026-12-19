@@ -3,6 +3,7 @@ in the data/ folder on this computer."""
 from __future__ import annotations
 
 import csv
+import re
 import io
 import json
 import secrets
@@ -261,6 +262,13 @@ def days(limit: int = 7) -> list[dict]:
     return sorted(by_day.values(), key=lambda r: r["date"], reverse=True)[:limit]
 
 
+def _csv_cell(v: object) -> object:
+    """A cell starting with = + - @ would run as a formula in a spreadsheet: make it plain text."""
+    if isinstance(v, str) and re.match(r"^[\s\x00-\x1f]*[=+\-@]", v):
+        return "'" + v
+    return v
+
+
 @app.get("/api/days/{day}.csv")
 def day_csv(day: str) -> Response:
     scans = _day_scans(day)
@@ -274,9 +282,10 @@ def day_csv(day: str) -> Response:
         for e in s["result"]["entries"]:
             if e["status"] != "excluded" and e["amount"] is not None:
                 total += e["amount"]
-            w.writerow([day, page_no, e["column"], e["row"], e["item"], e["qty"] or "",
-                        "" if e["amount"] is None else f"{e['amount']}.00", e["status"],
-                        e["raw_amount"] or "", "; ".join(e["reasons"])])
+            w.writerow([_csv_cell(c) for c in (
+                day, page_no, e["column"], e["row"], e["item"], e["qty"] or "",
+                "" if e["amount"] is None else f"{e['amount']}.00", e["status"],
+                e["raw_amount"] or "", "; ".join(e["reasons"]))])
     w.writerow([day, "", "", "", "TOTAL", "", f"{total}.00", "", "", ""])
     return Response("\ufeff" + buf.getvalue(), media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="system-a-{day}.csv"'})

@@ -85,7 +85,10 @@ def looks_like_amount(text: str) -> bool:
     if real_digits == 0:
         return False  # "uw" alone is too ambiguous; it needs a real digit like "4W"
     mapped = sum(c.isdigit() or c in _SEPARATORS or c in _DOUBLE_ZERO or c in _DIGIT_LOOKALIKE for c in t)
-    return real_digits >= 1 and mapped / len(t) >= 0.75
+    # at least half of the letters/digits must be real digits: "40u", "S.00" and "4W"
+    # are amounts, but a word like "Bi7oo1" (= "Bigoo (1)") is not
+    alnum = sum(c.isdigit() or c.isalpha() for c in t)
+    return mapped / len(t) >= 0.75 and real_digits * 2 >= alnum
 
 
 def parse_amount(raw: str) -> AmountReading:

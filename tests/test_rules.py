@@ -83,3 +83,20 @@ def test_usual_price_is_always_offered():
     amount, alts, status, reasons, _ = _choose(line, book)
     assert status == "check"
     assert 4 in [a["amount"] for a in alts[:2]]
+
+
+def test_word_with_lookalike_letters_is_not_an_amount():
+    from system_a.amounts import looks_like_amount
+    assert not looks_like_amount("Bi7oo1")
+    assert not looks_like_amount("ricell-1")
+    for ok in ("40u", "S.00", "4W", "30n0", "12.00", "4800"):
+        assert looks_like_amount(ok), ok
+
+
+def test_csv_cells_cannot_become_formulas():
+    from system_a.server import _csv_cell
+    assert _csv_cell("=SUM(A1)") == "'=SUM(A1)"
+    assert _csv_cell("+233") == "'+233"
+    assert _csv_cell("Bigoo Cola") == "Bigoo Cola"
+    assert _csv_cell("48.00") == "48.00"
+    assert _csv_cell(3) == 3

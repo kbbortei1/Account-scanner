@@ -1,0 +1,1002 @@
+// Post-OCR logic of system_a (amounts, dates, price book, layout, pipeline) for the browser.
+// A line-by-line port of the Python package: same rules, same output.
+// No imports, no dependencies; works in browsers and in Node.
+
+// ---------------------------------------------------------------- Python helpers
+
+// Characters Python's str.isspace() and re's \s treat as whitespace.
+const WS = "\\t\\n\\v\\f\\r\\x1c-\\x1f \\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
+const WS_RUNS = new RegExp(`[${WS}]+`, "g");
+const STRIP_RE = new RegExp(`^[${WS}]+|[${WS}]+$`, "g");
+
+// Python str.isdigit(): decimal digits plus superscripts, circled digits, etc.
+const DIGIT_EXTRA = [[178, 179], [185, 185], [4969, 4977], [6618, 6618], [8304, 8304], [8308, 8313],
+  [8320, 8329], [9312, 9320], [9332, 9340], [9352, 9360], [9450, 9450], [9461, 9469], [9471, 9471],
+  [10102, 10110], [10112, 10120], [10122, 10130], [68160, 68163], [69216, 69224], [69714, 69722],
+  [127232, 127242]];
+const ND = /\p{Nd}/u;
+const LETTER = /\p{L}/u;
+
+function isDigit(ch) {
+  if (ch >= "0" && ch <= "9") return true;
+  if (ND.test(ch)) return true;
+  const cp = ch.codePointAt(0);
+  return DIGIT_EXTRA.some(([a, b]) => cp >= a && cp <= b);
+}
+const isAlpha = (ch) => LETTER.test(ch);
+const chars = (s) => Array.from(s);               // code points, like iterating a Python str
+const cpLen = (s) => chars(s).length;
+const countIf = (s, pred) => chars(s).reduce((n, c) => n + (pred(c) ? 1 : 0), 0);
+const pyStrip = (s) => s.replace(STRIP_RE, "");
+const pySplit = (s) => s.split(WS_RUNS).filter(Boolean);
+
+// int() of a string of digits (Python raises ValueError on superscripts and the like).
+function pyInt(s) {
+  if (/^[0-9]+$/.test(s)) return Number(s);
+  let out = "";
+  for (const ch of s) {
+    if (ch >= "0" && ch <= "9") { out += ch; continue; }
+    if (!ND.test(ch)) throw new Error(`invalid literal for int(): '${s}'`);
+    // decimal digits come in runs of ten starting at zero
+    let cp = ch.codePointAt(0), k = 0;
+    while (ND.test(String.fromCodePoint(cp - 1))) { cp--; k++; }
+    out += String(k % 10);
+  }
+  if (!out) throw new Error(`invalid literal for int(): '${s}'`);
+  return Number(out);
+}
+
+// round(x): halves go to the even neighbour.
+function pyRound(x) {
+  const f = Math.floor(x);
+  const d = x - f;
+  if (d < 0.5) return f;
+  if (d > 0.5) return f + 1;
+  return f % 2 === 0 ? f : f + 1;
+}
+
+// round(x, n): correctly rounded, exact halves go to even.
+function pyRoundN(x, n) {
+  if (!Number.isFinite(x)) return x;
+  const s = x * 2 ** (n + 1);
+  if (Number.isInteger(s) && Math.abs(s) % 2 === 1) {       // an exact tie
+    const y = x * 10 ** n;
+    const f = Math.floor(y);
+    return (f % 2 === 0 ? f : f + 1) / 10 ** n;
+  }
+  return Number(x.toFixed(n));
+}
+
+// statistics.median
+function median(values) {
+  const d = Array.from(values).sort((a, b) => a - b);
+  const n = d.length;
+  if (n === 0) throw new Error("no median for empty data");
+  const i = Math.floor(n / 2);
+  return n % 2 === 1 ? d[i] : (d[i - 1] + d[i]) / 2;
+}
+
+// math.dist for 2-D points, ported from CPython's vector_norm (correctly rounded).
+function dlMul(x, y) {
+  const z = x * y;
+  const split = (a) => { const c = 134217729 * a; const hi = c - (c - a); return [hi, a - hi]; };
+  const [xh, xl] = split(x), [yh, yl] = split(y);
+  return [z, ((xh * yh - z) + xh * yl + xl * yh) + xl * yl];
+}
+function dlFastSum(a, b) {
+  const x = a + b;
+  const z = x - a;
+  return [x, b - z];
+}
+function frexpExp(x) {
+  let e = Math.floor(Math.log2(x)) + 1;
+  while (x * 2 ** -e >= 1) e++;
+  while (x * 2 ** -e < 0.5) e--;
+  return e;
+}
+function dist(p, q) {
+  const vec = [Math.abs(p[0] - q[0]), Math.abs(p[1] - q[1])];
+  if (vec.some(Number.isNaN)) return NaN;
+  const max = Math.max(vec[0], vec[1]);
+  if (max === Infinity || max === 0) return max;
+  const scale = 2 ** -frexpExp(max);
+  let csum = 1.0, frac1 = 0.0, frac2 = 0.0;
+  for (let x of vec) {
+    x *= scale;
+    const pr = dlMul(x, x);
+    const sm = dlFastSum(csum, pr[0]);
+    csum = sm[0];
+    frac1 += pr[1];
+    frac2 += sm[1];
+  }
+  let h = Math.sqrt(csum - 1.0 + (frac1 + frac2));
+  const pr = dlMul(-h, h);
+  const sm = dlFastSum(csum, pr[0]);
+  csum = sm[0];
+  frac1 += pr[1];
+  frac2 += sm[1];
+  const x = csum - 1.0 + (frac1 + frac2);
+  h += x / (2.0 * h);
+  return h / scale;
+}
+
+// difflib.SequenceMatcher(None, a, b).ratio()
+export function similar(a, b) {
+  a = chars(a); b = chars(b);
+  const la = a.length, lb = b.length;
+  const b2j = new Map();
+  b.forEach((ch, i) => { if (!b2j.has(ch)) b2j.set(ch, []); b2j.get(ch).push(i); });
+  if (lb >= 200) {                                    // autojunk: drop very common characters
+    const ntest = Math.floor(lb / 100) + 1;
+    for (const [ch, idxs] of [...b2j]) if (idxs.length > ntest) b2j.delete(ch);
+  }
+  const longest = (alo, ahi, blo, bhi) => {
+    let besti = alo, bestj = blo, bestsize = 0;
+    let j2len = new Map();
+    for (let i = alo; i < ahi; i++) {
+      const next = new Map();
+      for (const j of b2j.get(a[i]) || []) {
+        if (j < blo) continue;
+        if (j >= bhi) break;
+        const k = (j2len.get(j - 1) || 0) + 1;
+        next.set(j, k);
+        if (k > bestsize) { besti = i - k + 1; bestj = j - k + 1; bestsize = k; }
+      }
+      j2len = next;
+    }
+    // no junk, so only the non-junk extensions apply
+    while (besti > alo && bestj > blo && a[besti - 1] === b[bestj - 1]) { besti--; bestj--; bestsize++; }
+    while (besti + bestsize < ahi && bestj + bestsize < bhi && a[besti + bestsize] === b[bestj + bestsize]) bestsize++;
+    return [besti, bestj, bestsize];
+  };
+  let matches = 0;
+  const queue = [[0, la, 0, lb]];
+  while (queue.length) {
+    const [alo, ahi, blo, bhi] = queue.pop();
+    const [i, j, k] = longest(alo, ahi, blo, bhi);
+    if (k) {
+      matches += k;
+      if (alo < i && blo < j) queue.push([alo, i, blo, j]);
+      if (i + k < ahi && j + k < bhi) queue.push([i + k, ahi, j + k, bhi]);
+    }
+  }
+  return la + lb ? 2.0 * matches / (la + lb) : 1.0;
+}
+
+// ---------------------------------------------------------------- OCR token
+
+/** One line-fragment of text found on the page. quad: 4 corners (x, y), clockwise from top-left. */
+export class Token {
+  constructor(text, score, quad) {
+    this.text = text;
+    this.score = score;
+    this.quad = quad;
+  }
+  get x0() { return Math.min(...this.quad.map((p) => p[0])); }
+  get x1() { return Math.max(...this.quad.map((p) => p[0])); }
+  get y0() { return Math.min(...this.quad.map((p) => p[1])); }
+  get y1() { return Math.max(...this.quad.map((p) => p[1])); }
+  get cx() { return this.quad.reduce((s, p) => s + p[0], 0) / 4; }
+  get cy() { return this.quad.reduce((s, p) => s + p[1], 0) / 4; }
+  get height() { const [a, b, c, d] = this.quad; return (dist(a, d) + dist(b, c)) / 2; }
+  get width() { const [a, b, c, d] = this.quad; return (dist(a, b) + dist(d, c)) / 2; }
+  /** Slope angle (radians) of the text baseline. */
+  get angle() {
+    const [a, b, c, d] = this.quad;
+    return Math.atan2(((b[1] - a[1]) + (c[1] - d[1])) / 2, ((b[0] - a[0]) + (c[0] - d[0])) / 2);
+  }
+  toJSON() { return { text: this.text, score: this.score, quad: this.quad }; }
+  static from(t) { return t instanceof Token ? t : new Token(t.text, t.score, t.quad); }
+}
+
+// dataclass equality: same text, score and corners
+function tokenEq(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.text !== b.text || a.score !== b.score || a.quad.length !== b.quad.length) return false;
+  return a.quad.every((p, i) => p.length === b.quad[i].length && p.every((v, j) => v === b.quad[i][j]));
+}
+
+// ---------------------------------------------------------------- amounts
+
+// Characters OCR confuses with digits, when we already know the text is an amount.
+const DIGIT_LOOKALIKE = {
+  O: "0", o: "0", D: "0", Q: "0", u: "0", U: "0", v: "0", V: "0",
+  c: "0", C: "0", e: "0",
+  S: "5", s: "5", $: "5",
+  l: "1", I: "1", "|": "1", i: "1", "!": "1", j: "1", J: "1", t: "1",
+  Z: "2", z: "2",
+  B: "8",
+  g: "9", q: "9",
+  G: "6", b: "6",
+  T: "7", y: "7",
+  A: "4",
+};
+// Handwritten "00" collapses into one squiggle that OCR reads as one of these.
+const DOUBLE_ZERO = { w: "00", W: "00", m: "00", n: "00" };
+const SEPARATORS = new Set(".:-,·_;'`~");
+const has = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
+
+export const MAX_DIGITS = 7;
+
+// Handwritten digits this writer's pen makes look alike (the "B / 13" effect).
+export const CONFUSABLE = { 1: "7", 7: "1", 5: "6", 6: "5", 3: "8", 8: "3", 4: "9", 9: "4" };
+
+function normalise(raw) {
+  const out = [];
+  let guessed = false;
+  for (const ch of pyStrip(raw)) {
+    if (isDigit(ch)) out.push(ch);
+    else if (SEPARATORS.has(ch)) out.push(".");
+    else if (has(DOUBLE_ZERO, ch)) { out.push(DOUBLE_ZERO[ch]); guessed = true; }
+    else if (has(DIGIT_LOOKALIKE, ch)) { out.push(DIGIT_LOOKALIKE[ch]); guessed = true; }
+    // anything else (spaces, brackets, stray letters) is dropped
+  }
+  const s = out.join("").replace(/\.+/g, ".").replace(/^\.+|\.+$/g, "");
+  return [s, guessed];
+}
+
+/** True if a fragment is (mostly) an amount rather than a word or quantity. */
+export function looksLikeAmount(text) {
+  const t = pyStrip(text);
+  if (!t || t.startsWith("(")) return false;
+  const realDigits = countIf(t, isDigit);
+  if (realDigits === 0) return false;   // "uw" alone is too ambiguous; it needs a real digit like "4W"
+  const mapped = countIf(t, (c) => isDigit(c) || SEPARATORS.has(c) || has(DOUBLE_ZERO, c) || has(DIGIT_LOOKALIKE, c));
+  // at least half of the letters/digits must be real digits: "40u", "S.00" and "4W"
+  // are amounts, but a word like "Bi7oo1" (= "Bigoo (1)") is not
+  const alnum = countIf(t, (c) => isDigit(c) || isAlpha(c));
+  return mapped / cpLen(t) >= 0.75 && realDigits * 2 >= alnum;
+}
+
+const CLEAN_FORMAT = new RegExp(`^[${WS}]*\\p{Nd}{1,6}\\.00[${WS}]*$`, "u");
+const TIMES_N = new RegExp(`[xX×][${WS}]*\\p{Nd}`, "u");
+
+/** Ranked readings of a handwritten amount, in whole cedis. */
+export function parseAmount(raw) {
+  const notes = [];
+  const [s, guessed] = normalise(raw);
+  const cleanFormat = CLEAN_FORMAT.test(raw);
+  const cands = new Map();
+  const add = (value, prior, reason) => {
+    if (value <= 0 || value > 9999999) return;       // len(str(value)) > MAX_DIGITS
+    if (!cands.has(value) || cands.get(value).prior < prior) cands.set(value, { value, prior, reason });
+  };
+  const reading = (candidates, clean, nts, unusual) => ({
+    raw, cleaned: s, candidates, cleanFormat: clean, notes: nts, unusual, best: candidates[0] || null,
+  });
+
+  if (!s || !chars(s).some(isDigit)) return reading([], false, ["no digits found"], false);
+
+  if (s.includes(".")) {
+    const at = s.indexOf(".");
+    const head = s.slice(0, at);
+    const tail = s.slice(at + 1).replaceAll(".", "");
+    if (!head) {
+      notes.push("only the pesewas part is visible");
+    } else {
+      const value = pyInt(head);
+      const t2 = tail.slice(0, 2);
+      if (t2 === "00" || t2 === "0" || t2 === "") {
+        add(value, cleanFormat ? 0.95 : 0.85, "read as written");
+      } else {
+        // the book always ends in .00: a "60" or "08" is a misread "00"
+        add(value, 0.7, `pesewas read as .${t2}, book always uses .00`);
+        notes.push(`unusual pesewas .${t2}`);
+      }
+      if (tail.length > 2) {
+        notes.push(`extra marks after the amount ('${tail.slice(2)}')`);
+        if (TIMES_N.test(raw) || /^00[7xX]\p{Nd}$/u.test(tail)) {
+          const last = tail.slice(-1);
+          const mult = isDigit(last) ? pyInt(last) : 1;
+          if (mult > 1) add(value * mult, 0.35, `written as ${value}.00 x${mult}`);
+        }
+      }
+    }
+  } else {
+    const d = s;
+    if (d.length >= 3 && d.endsWith("00")) {
+      add(pyInt(d.slice(0, -2)), 0.8, "decimal point missing (…00 = .00)");
+      add(pyInt(d), 0.25, "whole number written without .00");
+      if (d.length >= 4 && d[d.length - 3] === "1") {
+        // "4100": the decimal point was read as a 1
+        add(pyInt(d.slice(0, -3)), 0.4, "decimal point read as a '1'");
+      }
+    } else if (d.length >= 3 && d.endsWith("0")) {
+      // e.g. "480", "300" squiggle: could be whole cedis
+      add(pyInt(d), 0.6, "whole number written without .00");
+      add(pyInt(d.slice(0, -1)), 0.3, "last zero may be part of a squiggled .00");
+    } else {
+      add(pyInt(d), 0.6, "whole number written without .00");
+    }
+  }
+
+  // one-digit swaps of easily confused digits, as low-prior alternatives
+  for (const c of [...cands.values()]) {
+    const digits = String(c.value);
+    for (let i = 0; i < digits.length; i++) {
+      const ch = digits[i];
+      if (has(CONFUSABLE, ch)) {
+        const swapped = Number(digits.slice(0, i) + CONFUSABLE[ch] + digits.slice(i + 1));
+        add(swapped, 0.3 * c.prior, `'${ch}' may be a '${CONFUSABLE[ch]}'`);
+      }
+    }
+  }
+
+  if (guessed) notes.push("some marks read as digits");
+  const unusual = guessed || (!s.includes(".") && !(s.length >= 3 && s.endsWith("00")));
+  const ordered = [...cands.values()].sort((a, b) => b.prior - a.prior);
+  return reading(ordered, cleanFormat, notes, unusual);
+}
+
+export function formatCedis(value) {
+  return value == null ? "" : `${String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ",")}.00`;
+}
+
+// ---------------------------------------------------------------- dates
+// Handwritten slashes are often read as '1' ("18/12/26" -> "18112126"), so we try every
+// way of splitting the digits and keep the reading closest to when the photo was taken.
+
+const isLeap = (y) => y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const DAYS_BEFORE_MONTH = DAYS_IN_MONTH.map((_, i) => DAYS_IN_MONTH.slice(0, i).reduce((a, b) => a + b, 0));
+
+// A calendar date like Python's datetime.date; ord counts days (date.toordinal()).
+function makeDate(y, m, d) {
+  if (!(y >= 1 && y <= 9999) || !(m >= 1 && m <= 12)) return null;
+  const dim = m === 2 && isLeap(y) ? 29 : DAYS_IN_MONTH[m - 1];
+  if (!(d >= 1 && d <= dim)) return null;
+  const py = y - 1;
+  const ord = py * 365 + Math.floor(py / 4) - Math.floor(py / 100) + Math.floor(py / 400)
+    + DAYS_BEFORE_MONTH[m - 1] + (m > 2 && isLeap(y) ? 1 : 0) + d;
+  return { y, m, d, ord };
+}
+const isoDate = (dt) => `${String(dt.y).padStart(4, "0")}-${String(dt.m).padStart(2, "0")}-${String(dt.d).padStart(2, "0")}`;
+
+function dateCandidates(raw) {
+  let digits = raw.replace(/[/\\|.\-]/g, "/");
+  digits = digits.replace(/[^0-9/]/g, "");
+  const out = new Map();
+
+  const tryAdd = (d, m, y) => {
+    if (!/^[0-9]+$/.test(d) || !/^[0-9]+$/.test(m) || !/^[0-9]+$/.test(y)) return;   // int() fails
+    let yy = Number(y);
+    if (y.length === 2) yy += 2000;
+    else if (y.length !== 4) return;
+    const dt = makeDate(yy, Number(m), Number(d));
+    if (dt) out.set(dt.ord, dt);
+  };
+
+  const parts = digits.split("/").filter(Boolean);
+  if (parts.length === 3) tryAdd(...parts);
+  const flat = digits.replaceAll("/", "");
+  // slashes read as '1': D{1,2} 1 M{1,2} 1 Y{2,4}, or slashes dropped entirely
+  for (const dl of [1, 2]) {
+    for (const ml of [1, 2]) {
+      for (const sep of [0, 1]) {
+        const i = dl;
+        if (sep && (i >= flat.length || flat[i] !== "1")) continue;
+        const j = i + sep + ml;
+        const k = j + sep;
+        if (sep && (j >= flat.length || flat[j] !== "1")) continue;
+        const d = flat.slice(0, dl), m = flat.slice(i + sep, j), y = flat.slice(k);
+        if (y.length === 2 || y.length === 4) tryAdd(d, m, y);
+      }
+    }
+  }
+  return [...out.values()].sort((a, b) => a.ord - b.ord);
+}
+
+function localDate(when) {
+  const t = when instanceof Date ? when : new Date(when);
+  return makeDate(t.getFullYear(), t.getMonth() + 1, t.getDate());
+}
+
+/** texts: OCR fragments from the top of the page, in reading order. takenAt: Date or null. */
+function findDateRaw(texts, takenAt) {
+  const ref = localDate(takenAt || new Date());
+  let best = null;
+  for (const raw of texts) {
+    if (countIf(raw, isDigit) < 4) continue;
+    const cands = dateCandidates(raw);
+    if (!cands.length) continue;
+    for (const c of cands) {
+      let gap = Math.abs(c.ord - ref.ord);
+      let source = "page";
+      let value = c;
+      if (gap > 45) {
+        const alt = makeDate(ref.y, c.m, c.d);   // date.replace(year=...) fails on 29 Feb
+        if (!alt) continue;
+        if (Math.abs(alt.ord - ref.ord) <= 45) {
+          value = alt; source = "page (year from photo date)"; gap = Math.abs(alt.ord - ref.ord);
+        } else {
+          continue;
+        }
+      }
+      const score = gap;
+      const others = cands.filter((x) => x.ord !== c.ord && Math.abs(x.ord - ref.ord) <= 400);
+      const reading = { value, source, raw, alternatives: others.slice(0, 3) };
+      if (best === null || score < best[0]) best = [score, reading];
+    }
+  }
+  if (best) return best[1];
+  if (takenAt) return { value: localDate(takenAt), source: "photo", raw: "", alternatives: [] };
+  return null;
+}
+
+/** The page date: {value: "YYYY-MM-DD", source, raw, alternatives: [...]} or null. */
+export function findDate(texts, takenAt = null) {
+  const d = findDateRaw(texts, takenAt);
+  return d && { value: isoDate(d.value), source: d.source, raw: d.raw, alternatives: d.alternatives.map(isoDate) };
+}
+
+// ---------------------------------------------------------------- price book
+
+export function itemKey(name) {
+  let s = name.toLowerCase();
+  s = s.replace(/\([^\n]*?\)|\p{Nd}/gu, " ");
+  s = s.replace(/[^a-z]+/g, "");
+  return s;
+}
+
+/** Unit prices (whole cedis) per item. Keep it with toJSON() / PriceBook.fromJSON(). */
+export class PriceBook {
+  constructor() {
+    this.items = new Map();   // key -> {name, prices: [...]}
+  }
+
+  match(name) {
+    const key = itemKey(name);
+    if (cpLen(key) < 3) return null;
+    if (this.items.has(key)) return key;
+    let best = null, bestScore = -Infinity;
+    for (const k of this.items.keys()) {
+      const s = similar(k, key);
+      if (best === null || s > bestScore) { best = k; bestScore = s; }
+    }
+    if (best && similar(best, key) >= 0.8) return best;
+    return null;
+  }
+
+  unitPrice(name) {
+    const k = this.match(name);
+    if (!k) return null;
+    const prices = new Map();
+    for (const p of this.items.get(k).prices) prices.set(p, (prices.get(p) || 0) + 1);
+    if (!prices.size) return null;
+    let price = null, n = 0;
+    for (const [p, c] of prices) if (c > n) { price = p; n = c; }   // first seen wins ties
+    // only trust a price used most of the time: generic names like
+    // "Biscuit" cover several products with different prices
+    let total = 0;
+    for (const c of prices.values()) total += c;
+    return n / total >= 0.75 ? price : null;
+  }
+
+  add(name, unitPrice) {
+    const k = this.match(name) || itemKey(name);
+    if (cpLen(k) < 3) return;
+    if (!this.items.has(k)) this.items.set(k, { name, prices: [] });
+    const rec = this.items.get(k);
+    rec.prices = [...rec.prices, pyRoundN(unitPrice, 2)].slice(-30);
+  }
+
+  toJSON() {
+    const out = {};
+    for (const k of [...this.items.keys()].sort()) out[k] = { name: this.items.get(k).name, prices: [...this.items.get(k).prices] };
+    return out;
+  }
+
+  static fromJSON(obj) {
+    const pb = new PriceBook();
+    const data = typeof obj === "string" ? JSON.parse(obj) : obj || {};
+    for (const [k, rec] of Object.entries(data)) pb.items.set(k, { name: rec.name, prices: [...(rec.prices || [])] });
+    return pb;
+  }
+
+  /** Build a temporary book from confidently-read lines: [[name, qty, amount], ...]. */
+  static fromPage(entries) {
+    const pb = new PriceBook();
+    for (const [name, qty, amount] of entries) pb.add(name, amount / (qty || 1));
+    return pb;
+  }
+}
+
+// ---------------------------------------------------------------- layout
+// Group OCR fragments into book lines: `item (qty) amount`, organised in columns.
+
+const QTY_ONLY = new RegExp(`^[\\(\\[{]?[${WS}]*([0-9Iil|]{0,2})[${WS}]*[\\)\\]}lI|]?[${WS}]*-?$`);
+const QTY_IN_TEXT = new RegExp(`[\\(\\[{][${WS}]*([0-9Iil|SsOoDd]{1,2})[${WS}]*(?:[\\)\\]}lI|1-]|$)`, "g");
+const QTY_AMOUNT_GLUED = /^[\(\[{]([0-9])\)?([0-9]{1,4}[.:\-·,][0-9OoUuWw]{1,2}.*)$/;
+const BARE_QTY = new RegExp(`[${WS}]([0-9Il|]{1,2})$`);
+const ITEM_TAIL = new RegExp(`[${WS}\\-–(]+$`);
+const LEAK_PREFIX = new RegExp(`^[^A-Za-z]*[${WS}]+`);
+const LEAK_NUMBER = new RegExp(`^\\p{Nd}+[${WS}]*`, "u");
+const WORDS = new RegExp(`[^${WS}]+`, "gu");
+const SPECIAL_LINES = [["cash at hand", "cash_at_hand"], ["total", "total"], ["balance", "balance"]];
+
+const DIGITISH = { I: "1", i: "1", l: "1", "|": "1", S: "5", s: "5", O: "0", o: "0", D: "0", d: "0" };
+const digitish = (s) => chars(s).map((c) => (has(DIGITISH, c) ? DIGITISH[c] : c)).join("");
+const isAsciiDigits = (s) => /^[0-9]+$/.test(s);
+
+class Fragment {
+  constructor(token) {
+    this.token = token;
+    this.item = "";
+    this.qty = null;
+    this.qtySeen = false;
+    this.amountRaw = null;
+    this.dashBeforeAmount = false;
+  }
+  get kind() {
+    if (countIf(this.item, isAlpha) >= 2) return "item";
+    if (this.amountRaw) return "amount";
+    if (this.qtySeen) return "qty";
+    return "noise";
+  }
+}
+
+/** The part of a token covering characters [a, b), by linear interpolation along its box. */
+function subToken(tok, a, b, text) {
+  const n = Math.max(1, cpLen(tok.text));
+  const [p0, p1, p2, p3] = tok.quad;
+  const lerp = (p, q, f) => [p[0] + (q[0] - p[0]) * f, p[1] + (q[1] - p[1]) * f];
+  const fa = a / n, fb = b / n;
+  return new Token(text, tok.score, [lerp(p0, p1, fa), lerp(p0, p1, fb), lerp(p3, p2, fb), lerp(p3, p2, fa)]);
+}
+
+/** An amount followed by more words means the OCR joined two columns. */
+export function splitAcrossColumns(tokIn) {
+  const tok = Token.from(tokIn);
+  const text = tok.text;
+  const cp = (i) => cpLen(text.slice(0, i));          // string index -> Python index
+  const words = [...text.matchAll(WORDS)].map((m) => ({ word: m[0], start: m.index, end: m.index + m[0].length }));
+  for (let i = 0; i < words.length - 1; i++) {
+    const w = words[i].word;
+    const after = words.slice(i + 1).map((x) => x.word).join(" ");
+    if (i > 0 && looksLikeAmount(w.replace(/^-+/, "")) && digitish(w).replaceAll(":", ".").includes(".")
+        && countIf(after, isAlpha) >= 3) {
+      const cut = words[i].end;
+      const nxt = words[i + 1].start;
+      return [subToken(tok, 0, cp(cut), text.slice(0, cut)),
+        ...splitAcrossColumns(subToken(tok, cp(nxt), cpLen(text), text.slice(nxt)))];
+    }
+  }
+  return [tok];
+}
+
+function parseFragmentRaw(tok) {
+  let text = pyStrip(tok.text.replaceAll("（", "(").replaceAll("）", ")"));
+  text = chars(text).map((c) => (c.codePointAt(0) < 128 ? c : "?")).join("");
+  const frag = new Fragment(tok);
+  let words = pySplit(text);
+
+  if (words.length) {
+    const last = words[words.length - 1];
+    const glued = QTY_AMOUNT_GLUED.exec(last);
+    if (glued) {                                      // "(13.00" = "(1) 3.00"
+      frag.qty = Number(glued[1]); frag.qtySeen = true;
+      frag.amountRaw = glued[2];
+      words = words.slice(0, -1);
+    } else {
+      const stripped = last.replace(/^[-–]+/, "");
+      if (looksLikeAmount(stripped) && !(words.length > 1 && QTY_ONLY.test(last) && last.includes("("))) {
+        frag.amountRaw = stripped;
+        frag.dashBeforeAmount = stripped !== last
+          || (words.length > 1 && (words[words.length - 2].endsWith("-") || words[words.length - 2].endsWith("–")));
+        words = words.slice(0, -1);
+        if (words.length && (words[words.length - 1] === "-" || words[words.length - 1] === "–")) words = words.slice(0, -1);
+      }
+    }
+  }
+
+  let rest = words.join(" ");
+  let m = null;
+  for (const x of rest.matchAll(QTY_IN_TEXT)) m = x;
+  if (m) {
+    frag.qtySeen = true;
+    let g = m[1];
+    if (g.length === 2 && "lI|".includes(g[1])) g = g[0];   // "(1l": the closing bracket read as an l
+    const digits = digitish(g).replace(/\P{Nd}/gu, "");
+    if (digits && frag.qty === null) frag.qty = pyInt(digits);
+    rest = pyStrip(rest.slice(0, m.index) + rest.slice(m.index + m[0].length));
+  } else if (QTY_ONLY.test(rest) && /[()[\]]/.test(rest)) {
+    frag.qtySeen = true;
+    const digits = digitish(rest).replace(/\P{Nd}/gu, "");
+    if (digits && frag.qty === null) frag.qty = pyInt(digits);
+    rest = "";
+  } else {
+    // "Bigo0 orange 10 4.00": a bare 1-2 digit number before the amount is "(1)"
+    const tail = BARE_QTY.exec(rest);
+    if (tail && frag.amountRaw) {
+      const w = digitish(tail[1]);
+      if (isAsciiDigits(w)) {
+        frag.qtySeen = true;
+        frag.qty = w.length === 2 && "01".includes(w[1]) ? Number(w[0]) : Number(w);
+        rest = rest.slice(0, tail.index);
+      }
+    }
+  }
+  frag.item = pyStrip(rest.replace(ITEM_TAIL, ""));
+  return frag;
+}
+
+/** Split one OCR fragment into item words, quantity and amount. */
+export function parseFragment(tok) {
+  const f = parseFragmentRaw(Token.from(tok));
+  return { token: f.token, item: f.item, qty: f.qty, qtySeen: f.qtySeen, amountRaw: f.amountRaw,
+    dashBeforeAmount: f.dashBeforeAmount, kind: f.kind };
+}
+
+/** One book line, before amounts are interpreted. */
+export class Line {
+  constructor(item, qty, amountRaw, dashBeforeAmount, tokens, amountToken,
+    { column = 0, row = 0, special = null, orphan = false } = {}) {
+    this.item = item;
+    this.qty = qty;
+    this.amountRaw = amountRaw;
+    this.dashBeforeAmount = dashBeforeAmount;
+    this.tokens = tokens.map(Token.from);
+    this.amountToken = amountToken ? Token.from(amountToken) : null;
+    this.column = column;
+    this.row = row;
+    this.special = special;     // e.g. "cash_at_hand"
+    this.orphan = orphan;       // amount with no item name next to it
+  }
+  get bbox() {
+    const toks = this.amountToken ? [...this.tokens, this.amountToken] : this.tokens;
+    return [Math.trunc(Math.min(...toks.map((t) => t.x0))), Math.trunc(Math.min(...toks.map((t) => t.y0))),
+      Math.trunc(Math.max(...toks.map((t) => t.x1))), Math.trunc(Math.max(...toks.map((t) => t.y1)))];
+  }
+  get ocrScore() {
+    if (this.amountToken !== null) return this.amountToken.score;
+    return Math.min(...this.tokens.map((t) => t.score));
+  }
+}
+
+class Geometry {
+  constructor(tokens) {
+    const long = tokens.filter((t) => t.width > 2.5 * t.height && t.score > 0.6 && Math.abs(t.angle) < 0.6);
+    this.anchors = long.map((t) => [t.cx, t.cy, t.angle]);
+    this.globalAngle = this.anchors.length ? median(this.anchors.map((a) => a[2])) : 0.0;
+    const hs = tokens.filter((t) => t.score > 0.6).map((t) => t.height);
+    this.h = hs.length ? median(hs) : 40.0;
+  }
+  angleAt(x, y) {
+    if (this.anchors.length < 3) return this.globalAngle;
+    const d2 = (a) => (a[0] - x) ** 2 + (a[1] - y) ** 2;
+    const near = [...this.anchors].sort((a, b) => d2(a) - d2(b)).slice(0, 7);
+    return median(near.map((a) => a[2]));
+  }
+  /** Vertical distance of b from the text line running through a (pixels). */
+  rowOffset(a, b) {
+    const ang = this.angleAt((a.cx + b.cx) / 2, (a.cy + b.cy) / 2);
+    return b.cy - (a.cy + Math.tan(ang) * (b.cx - a.cx));
+  }
+  rowKey(t, xRef) {
+    const ang = this.angleAt(t.cx, t.cy);
+    return t.cy + Math.tan(ang) * (xRef - t.cx);
+  }
+}
+
+/** Left edges of the written columns: where many item names start. */
+function columnEdges(xs, width) {
+  const groups = [];
+  for (const x of [...xs].sort((a, b) => a - b)) {
+    const g = groups[groups.length - 1];
+    if (g && x - g[g.length - 1] < 0.05 * width) g.push(x);
+    else groups.push([x]);
+  }
+  // a real column has many names starting there; a few strays do not make a column
+  const big = groups.reduce((m, g) => Math.max(m, g.length), 0);
+  const edges = groups.filter((g) => g.length >= Math.max(4, 0.25 * big)).map((g) => Math.min(...g));
+  return edges.length ? edges : [0.0];
+}
+
+function columnAt(x, edges, width) {
+  let col = 0;
+  edges.forEach((e, i) => { if (x >= e - 0.03 * width) col = i; });
+  return col + 1;
+}
+
+function assignColumns(lines, geo, width) {
+  const edges = columnEdges(lines.filter((l) => !l.orphan).map((l) => l.tokens[0].x0), width);
+  for (const l of lines) l.column = columnAt(l.tokens[0].x0, edges, width);
+  for (const c of new Set(lines.map((l) => l.column))) {
+    const colLines = lines.filter((l) => l.column === c);
+    const xRef = median(colLines.map((l) => l.tokens[0].x0));
+    const keys = new Map(colLines.map((l) => [l, geo.rowKey(l.tokens[0], xRef)]));
+    colLines.sort((a, b) => keys.get(a) - keys.get(b));
+    colLines.forEach((l, i) => { l.row = i + 1; });
+  }
+}
+
+/** Lines of the page: {lines, dateTexts, ignored, angleDeg}. */
+export function buildLayout(tokensIn, width, height) {
+  const tokens = tokensIn.map(Token.from).filter((t) => t.score >= 0.3 && pyStrip(t.text));
+  const geo = new Geometry(tokens);
+  const h = geo.h;
+  const ignored = [];
+
+  // --- date: digit-heavy fragment near the top
+  const dateTexts = [];
+  let rest = [];
+  for (const t of [...tokens].sort((a, b) => a.y0 - b.y0)) {
+    const digits = countIf(t.text, isDigit);
+    if (t.y0 < 0.12 * height && digits >= 5 && digits / Math.max(1, cpLen(t.text.replaceAll(" ", ""))) > 0.7) {
+      dateTexts.push(t.text);
+    } else {
+      rest.push(t);
+    }
+  }
+
+  // --- facing page leaking in at the left/right edge
+  const frags = [];
+  rest = rest.flatMap(splitAcrossColumns);
+  for (const t of rest) {
+    if (t.x1 < 0.045 * width || t.x0 > 0.985 * width) { ignored.push(t); continue; }
+    const f = parseFragmentRaw(t);
+    if (t.x0 < 0.015 * width && f.kind === "item") {
+      // "1000 U fresh (1)": strip the neighbour page's amount glued to our item
+      f.item = f.item.replace(LEAK_PREFIX, "");
+      f.item = f.item.replace(LEAK_NUMBER, "");
+    }
+    if (f.kind === "noise") { ignored.push(t); continue; }
+    frags.push(f);
+  }
+
+  const items = frags.filter((f) => f.kind === "item").sort((a, b) => a.token.x0 - b.token.x0);
+  let amounts = frags.filter((f) => f.kind === "amount");
+  const qtys = frags.filter((f) => f.kind === "qty");
+
+  const edges = columnEdges(items.map((f) => f.token.x0), width);
+  const colOf = (t) => columnAt(t.x0, edges, width);
+
+  // amounts left of the first column (no name beside them) belong to the facing page
+  const firstEdge = edges.length ? edges[0] : 0;
+  const keep = [];
+  for (const a of amounts) {
+    if (a.token.x0 < firstEdge + 0.5 * h) ignored.push(a.token);   // left of where the names start
+    else keep.push(a);
+  }
+  amounts = keep;
+
+  // --- merge item fragments that continue the same name ("Voltic" + "m/s() 5.00")
+  const merged = [];
+  const used = new Set();
+  for (const f of items) {
+    if (used.has(f)) continue;
+    const line = { frags: [f], item: f.item, qty: f.qty, amountRaw: f.amountRaw,
+      dash: f.dashBeforeAmount, amountToken: f.amountRaw ? f.token : null };
+    used.add(f);
+    let cur = f;
+    while (line.amountRaw === null) {
+      let nxt = null;
+      for (const g of items) {
+        if (used.has(g)) continue;
+        const gap = g.token.x0 - cur.token.x1;
+        if (colOf(g.token) !== colOf(f.token)) continue;
+        if (-0.5 * h < gap && gap < 2.5 * h && Math.abs(geo.rowOffset(cur.token, g.token)) < 0.5 * h) {
+          if (nxt === null || g.token.x0 < nxt.token.x0) nxt = g;
+        }
+      }
+      if (nxt === null) break;
+      used.add(nxt);
+      line.frags.push(nxt);
+      line.item = pyStrip(`${line.item} ${nxt.item}`);
+      line.qty = nxt.qty !== null ? nxt.qty : line.qty;
+      if (nxt.amountRaw) { line.amountRaw = nxt.amountRaw; line.dash = nxt.dashBeforeAmount; line.amountToken = nxt.token; }
+      cur = nxt;
+    }
+    merged.push(line);
+  }
+
+  // --- attach separate amount fragments to the item on the same row, to the left
+  const pairs = [];
+  merged.forEach((line, li) => {
+    if (line.amountRaw !== null) return;
+    const last = line.frags[line.frags.length - 1].token;
+    const first = line.frags[0].token;
+    amounts.forEach((a, ai) => {
+      const gap = a.token.x0 - last.x1;
+      if (a.token.x0 <= first.x0 + 0.5 * h || gap > 0.32 * width || gap < -1.5 * h) return;
+      if (colOf(a.token) !== colOf(first)) return;
+      const dy = geo.rowOffset(last, a.token);
+      if (Math.abs(dy) > 0.75 * h) return;
+      pairs.push([Math.max(gap, 0) + 4 * Math.abs(dy), li, ai]);
+    });
+  });
+  pairs.sort((p, q) => p[0] - q[0] || p[1] - q[1] || p[2] - q[2]);
+  const takenLines = new Set(), takenAmounts = new Set();
+  for (const [, li, ai] of pairs) {
+    if (takenLines.has(li) || takenAmounts.has(ai)) continue;
+    takenLines.add(li);
+    takenAmounts.add(ai);
+    const a = amounts[ai];
+    const line = merged[li];
+    line.amountRaw = a.amountRaw; line.dash = a.dashBeforeAmount; line.amountToken = a.token;
+    if (a.qty !== null && line.qty === null) line.qty = a.qty;
+  }
+
+  // --- attach stray quantity fragments "(1)" sitting between a name and its amount
+  for (const q of qtys) {
+    let best = null, bestCost = null;
+    for (const line of merged) {
+      const last = line.frags[line.frags.length - 1].token;
+      const right = line.amountToken !== null && line.amountToken !== last ? line.amountToken.x0 : last.x1 + 0.3 * width;
+      if (!(last.x0 < q.token.cx && q.token.cx < right + h)) continue;
+      const dy = Math.abs(geo.rowOffset(last, q.token));
+      if (dy > 0.75 * h) continue;
+      const cost = dy + 0.1 * Math.abs(q.token.x0 - last.x1);
+      if (bestCost === null || cost < bestCost) { best = line; bestCost = cost; }
+    }
+    if (best !== null) {
+      if (best.qty === null) best.qty = q.qty;
+      best.frags.push(q);
+    } else {
+      ignored.push(q.token);
+    }
+  }
+
+  const lines = [];
+  for (const line of merged) {
+    const toks = line.frags.map((f) => f.token);
+    const amountTok = line.amountToken !== null && !toks.some((t) => tokenEq(t, line.amountToken)) ? line.amountToken : null;
+    const name = pyStrip(line.item.replace(WS_RUNS, " "));
+    let special = null;
+    const low = name.toLowerCase().replace(/[^a-z ]/g, "");
+    for (const [key, tag] of SPECIAL_LINES) {
+      if (low.includes(key) || (key === "cash at hand" && low.startsWith("cash at"))) special = tag;
+    }
+    lines.push(new Line(name, line.qty, line.amountRaw, line.dash, toks, amountTok, { special }));
+  }
+
+  amounts.forEach((a, ai) => {
+    if (takenAmounts.has(ai)) return;
+    lines.push(new Line("", a.qty, a.amountRaw, a.dashBeforeAmount, [a.token], null, { orphan: true }));
+  });
+
+  assignColumns(lines, geo, width);
+  return { lines, dateTexts, ignored, angleDeg: geo.globalAngle * (180.0 / Math.PI) };
+}
+
+// ---------------------------------------------------------------- pipeline
+
+export const MIN_UNIT_PRICE = 0.25;  // cheapest thing in the shop (e.g. 2 toffees for 1.00 = 0.50)
+export const MAX_UNIT_PRICE = 60;    // a single item above this is unusual for this shop: flag, don't forbid
+
+const candEq = (a, b) => a.value === b.value && a.prior === b.prior && a.reason === b.reason;
+
+/** Pick the amount for one line: [amount, alternatives, status, reasons, confidence]. */
+export function choose(line, book) {
+  if (!line.amountRaw) return [null, [], "check", ["no amount found on this line"], 0.0];
+  const reading = parseAmount(line.amountRaw);
+  let cands = [...reading.candidates];
+  const reasons = [...reading.notes];
+  if (!cands.length) return [null, [], "check", [`could not read the amount '${line.amountRaw}'`], 0.0];
+
+  // "- 200", "- 10": a dash before a number without decimals means whole cedis
+  const dashWhole = line.dashBeforeAmount && !reading.cleaned.includes(".");
+  if (dashWhole) {
+    cands = cands.map((c) => (c.reason.startsWith("whole number")
+      ? { value: c.value, prior: 0.9, reason: "written as whole cedis after a dash" } : c));
+  }
+
+  const qty = line.qty || 1;
+  let expected = null;
+  if (book != null && line.item) {
+    const unit = book.unitPrice(line.item);
+    if (unit) expected = pyRound(unit * qty);
+  }
+
+  const scored = [];
+  for (const c of cands) {
+    let s = c.prior;
+    const unit = c.value / qty;
+    if (unit < MIN_UNIT_PRICE) s *= 0.05;   // e.g. "Soft drinks (50) 2.00" = 4 pesewas each: impossible
+    if (unit > MAX_UNIT_PRICE) s *= 0.4;
+    if (expected !== null && c.value === expected) s *= 2.0;   // the price book can break a tie...
+    scored.push([s, c]);
+  }
+  scored.sort((a, b) => b[0] - a[0]);
+  if (expected !== null && !scored.some(([, c]) => c.value === expected)) {
+    // ...but never replaces what is written: it is only offered as a choice
+    scored.push([0.0, { value: expected, prior: 0.0, reason: "usual price for this item" }]);
+  }
+  const [bestS, best] = scored[0];
+  const secondS = scored.length > 1 ? scored[1][0] : 0.0;
+  let confidence = bestS ? bestS / (bestS + secondS) : 0.0;
+  confidence *= Math.min(1.0, line.ocrScore + 0.1);
+
+  let status = "ok";
+  if (line.ocrScore < 0.75) {
+    status = "check";
+    reasons.push("handwriting hard to read");
+  }
+  if (reading.unusual && !dashWhole && expected !== best.value) {
+    status = "check";
+    reasons.push("amount not written like 7.00 or 700");
+  }
+  if (secondS > 0.45 * bestS && expected !== best.value) {
+    status = "check";
+    reasons.push("could be read more than one way");
+  }
+  if (expected !== null && best.value !== expected) {
+    status = "check";
+    reasons.push(`usually ${expected}.00 for this item`);
+  }
+  if (best.prior < 0.5 && expected !== best.value) status = "check";
+  if (status === "ok" && best.reason !== "read as written" && expected !== best.value) reasons.push(best.reason);
+
+  // choices shown to the user: best reading first, then the usual price (if it
+  // differs), then the next readings; at most 4
+  const ordered = [best];
+  if (expected !== null && expected !== best.value) ordered.push(scored.find(([, c]) => c.value === expected)[1]);
+  const head = [...ordered];
+  for (const [, c] of scored.slice(1)) if (!head.some((o) => candEq(o, c))) ordered.push(c);
+  const alts = ordered.slice(0, 4).map((c) => ({ amount: c.value, reason: c.reason }));
+  return [best.value, alts, status, reasons, pyRoundN(confidence, 2)];
+}
+
+/**
+ * Tokens -> lines -> chosen amounts -> day total.
+ * tokens: [{text, score, quad: [[x, y] x4]}]; takenAt: Date or null; book: PriceBook (or its JSON) or null.
+ * Returns the same object as Python's analyse(...).to_dict().
+ */
+export function analyse(tokens, width, height, { takenAt = null, book = null } = {}) {
+  if (book != null && !(book instanceof PriceBook)) book = PriceBook.fromJSON(book);
+  const layout = buildLayout(tokens, width, height);
+  const lines = [...layout.lines];
+
+  // Pass 1: lines written cleanly ("12.00", good OCR) teach us this page's prices.
+  const pageBook = new PriceBook();
+  for (const l of lines) {
+    if (l.item && l.amountRaw && !l.orphan && !l.special) {
+      const r = parseAmount(l.amountRaw);
+      if (r.cleanFormat && l.ocrScore >= 0.9 && r.best) pageBook.add(l.item, r.best.value / (l.qty || 1));
+    }
+  }
+  if (book != null) {
+    for (const rec of book.items.values()) for (const p of rec.prices) pageBook.add(rec.name, p);
+  }
+
+  const entries = [];
+  const specials = [];
+  const sortedLines = [...lines].sort((a, b) => a.column - b.column || a.row - b.row);
+  for (const l of sortedLines) {
+    let [amount, alts, status, reasons, conf] = choose(l, pageBook);
+    if (l.orphan) {
+      status = "check";
+      reasons = ["amount with no item name next to it", ...reasons];
+    }
+    const e = {
+      id: `c${l.column}r${l.row}`, column: l.column, row: l.row, item: l.item || "?", qty: l.qty,
+      raw_amount: l.amountRaw, amount, alternatives: alts, status,
+      reasons, confidence: conf, bbox: l.bbox, special: l.special,
+    };
+    (l.special ? specials : entries).push(e);
+  }
+
+  const d = findDateRaw(layout.dateTexts, takenAt);
+  let date = null;
+  const warnings = [];
+  if (d) {
+    date = { value: isoDate(d.value), source: d.source, raw: d.raw, alternatives: d.alternatives.map(isoDate) };
+    if (!d.source.startsWith("page")) {
+      warnings.push({ code: "no_date", severity: "warn",
+        message: "No date found on the page, so the photo's date was used. Tap the date to change it." });
+    }
+  } else {
+    warnings.push({ code: "no_date", message: "No date found on the page. Please set it.", severity: "warn" });
+  }
+  if (layout.ignored.length) {
+    const edge = layout.ignored.filter((t) => t.x1 < 0.05 * width || t.x0 > 0.98 * width);
+    if (edge.length) {
+      warnings.push({ code: "facing_page", message: `Ignored ${edge.length} bits of the next page at the edge.`, severity: "info" });
+    }
+  }
+
+  const total = entries.reduce((s, e) => s + (e.amount !== null ? e.amount : 0), 0);
+  const stats = { lines: entries.length, to_check: entries.filter((e) => e.status === "check").length,
+    angle_deg: pyRoundN(layout.angleDeg, 1) };
+  return { date, entries, specials, total, warnings, stats };
+}

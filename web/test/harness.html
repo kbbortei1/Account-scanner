@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>OCR harness</title>
+<!-- Dev only: runs the in-browser OCR on ?img=URL and POSTs the tokens to ?post=URL. -->
+<pre id="out">running…</pre>
+<script type="module">
+import { createOCR } from "../ocr.js";
+const q = new URLSearchParams(location.search);
+const log = (m) => (document.getElementById("out").textContent += "\n" + m);
+try {
+  const t0 = performance.now();
+  const ocr = await createOCR({ base: "../", preferGPU: q.get("gpu") === "1",
+    tune: { detGPU: q.get("detgpu") === "1", bucket: q.has("bucket") ? +q.get("bucket") : undefined, batch: q.has("batch") ? +q.get("batch") : undefined } });
+  const t1 = performance.now();
+  const blob = await (await fetch(q.get("img"))).blob();
+  const bmp = await createImageBitmap(blob);
+  const s = Math.min(1, 3000 / Math.max(bmp.width, bmp.height));
+  const page = new OffscreenCanvas(Math.round(bmp.width * s), Math.round(bmp.height * s));
+  page.getContext("2d").drawImage(bmp, 0, 0, page.width, page.height);
+  const t2 = performance.now();
+  const marks = {};
+  const res = await ocr.read(page, (stage, p) => { if (!(stage in marks)) marks[stage] = (performance.now() - t2) / 1000; });
+  const t3 = performance.now();
+  const body = JSON.stringify({ w: res.width, h: res.height, tokens: res.tokens,
+    timing: { load_models: (t1 - t0) / 1000, ocr: (t3 - t2) / 1000, marks }, threads: ort.env.wasm.numThreads, backend: ocr.backend, stats: res.stats });
+  log(`tokens ${res.tokens.length}, ocr ${((t3 - t2) / 1000).toFixed(1)} s`);
+  if (q.get("post")) await fetch(q.get("post"), { method: "POST", body });
+} catch (e) {
+  log("ERROR " + e.stack);
+  if (q.get("post")) await fetch(q.get("post"), { method: "POST", body: JSON.stringify({ error: String(e.stack || e) }) });
+}
+</script>

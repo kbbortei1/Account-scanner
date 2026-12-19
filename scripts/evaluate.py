@@ -48,9 +48,14 @@ def main() -> None:
     ap.add_argument("truth", type=Path)
     ap.add_argument("--fresh", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("--tokens", type=Path, help="score OCR tokens saved by another engine (e.g. the browser harness) instead of running OCR")
     a = ap.parse_args()
 
-    toks, w, h = tokens_for(a.photo, a.fresh)
+    if a.tokens:
+        d = json.loads(a.tokens.read_text(encoding="utf-8"))
+        toks, w, h = [Token.from_dict(t) for t in d["tokens"]], d["w"], d["h"]
+    else:
+        toks, w, h = tokens_for(a.photo, a.fresh)
     res = analyse(toks, w, h)
     truth = list(csv.DictReader(a.truth.open(encoding="utf-8")))
 

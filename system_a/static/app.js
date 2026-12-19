@@ -10,6 +10,14 @@ const store = {
 };
 const cedis = (n) => "GH₵ " + (n ?? 0).toLocaleString("en-GH") + ".00";
 const amt = (n) => (n == null ? "—" : n.toLocaleString("en-GH") + ".00");
+// Amounts in the book are whole cedis. Accept "1250", "1,250" or "1250.00"; refuse
+// anything else (like "12.50") instead of guessing what was meant. Same as web/format.js.
+function wholeAmount(value) {
+  const m = /^(?:GH₵|GHS|₵)?\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.0{1,2})?$/i.exec(String(value ?? "").trim());
+  if (!m) return null;
+  const n = Number(m[1].replace(/,/g, ""));
+  return Number.isSafeInteger(n) ? n : null;
+}
 
 // ---- access key: arrives once in the QR-code URL, then kept on the phone
 (function keepKey() {
@@ -294,10 +302,12 @@ $("#sheetCancel").addEventListener("click", closeSheet);
 $("#sheet").addEventListener("click", (ev) => { if (ev.target.id === "sheet") closeSheet(); });
 $("#sheetExclude").addEventListener("click", async () => { const e = editing; closeSheet(); await saveEntry(e, { status: "excluded" }); });
 $("#sheetSave").addEventListener("click", async () => {
-  const amount = parseInt($("#sheetAmount").value.replace(/\D/g, ""), 10);
-  const qty = parseInt($("#sheetQty").value.replace(/\D/g, ""), 10);
-  const body = { item: $("#sheetItem").value.trim() || "?", qty: isNaN(qty) ? null : qty, amount: isNaN(amount) ? null : amount };
-  if (body.amount == null) { toast("Type the amount"); return; }
+  const amount = wholeAmount($("#sheetAmount").value);
+  if (amount == null) { toast($("#sheetAmount").value.trim() ? "Amounts are whole cedis, like 45 or 45.00" : "Type the amount"); return; }
+  const qtyText = $("#sheetQty").value.trim();
+  const qty = qtyText === "" ? null : /^\d{1,5}$/.test(qtyText) && +qtyText > 0 ? +qtyText : NaN;
+  if (Number.isNaN(qty)) { toast("Qty is a whole number, like 2"); return; }
+  const body = { item: $("#sheetItem").value.trim() || "?", qty, amount };
   const e = editing; closeSheet();
   if (e) await saveEntry(e, { ...body, status: body.amount === e.amount && e.status === "ok" ? "ok" : "corrected" });
   else {
@@ -319,8 +329,10 @@ $("#dateInput").addEventListener("change", async (ev) => {
 
 // ---- Cash at hand
 function updateCash() {
-  const v = parseInt($("#cashInput").value.replace(/\D/g, ""), 10);
-  if (isNaN(v)) { $("#cashDiff").textContent = ""; return; }
+  const text = $("#cashInput").value.trim();
+  if (!text) { $("#cashDiff").textContent = ""; return; }
+  const v = wholeAmount(text);
+  if (v == null) { $("#cashDiff").textContent = "Type whole cedis, like 450"; return; }
   const d = v - scan.result.total;
   $("#cashDiff").textContent = d === 0 ? "Matches the total ✓" : `Difference: ${d > 0 ? "+" : "−"}${cedis(Math.abs(d))}`;
 }

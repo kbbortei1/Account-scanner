@@ -1,11 +1,14 @@
 # Account Scanner (System A)
 
-Photograph a page of a handwritten sales book with your phone. System A reads the lines, works out the amounts, and gives you the day's total, ready to check and export.
+Photograph a page of a handwritten sales book with your phone. Account Scanner reads the lines, works out the amounts, and gives you the day's total, ready to check and export.
+
+**Open the app on your phone: https://kbbortei1.github.io/Account-scanner/**
 
 It is built for real shop books: messy handwriting, missing decimal points (`4800` means `48.00`), `00` written as a squiggle, overwritten digits, a tilted photo, and the facing page showing at the edge.
 
-- **Runs on your own computer.** The phone talks to it over your Wi‑Fi. Photos never leave the computer, and there is no cloud service and no account.
-- **CPU only.** No graphics card needed. A page takes about 15 seconds on a 2018 laptop.
+- **Reads on your phone.** The text recognition runs inside the browser. Photos are never uploaded; saved days stay on the phone. No account.
+- **Works offline after the first visit.** The reader (about 25 MB) downloads once and is kept on the phone.
+- **Speed.** About 10–25 s per page on a laptop browser; phones vary (a recent mid‑range Android: roughly 15–30 s).
 - **Never silently guesses money.** Doubtful lines are flagged with the photo of that line and one‑tap choices.
 
 ## How it works
@@ -21,9 +24,11 @@ It is built for real shop books: messy handwriting, missing decimal points (`480
 5. **Use context.** A price book learned from your saved pages breaks ties ("Bigoo Cola (1) is always 4.00") and flags disagreements. It never overrides what is written.
 6. **Check and save.** A "To check" list shows each doubtful line with its photo crop. You tap the right value, the total updates, and the day can be downloaded as CSV.
 
-## Quick start
+## Two ways to use it
 
-Python 3.12 is recommended.
+**1. Phone only (recommended).** Open the link above, tap **Scan a page**. Add it to your home screen to use it like an app.
+
+**2. Laptop + phone over Wi‑Fi.** The original Python version, faster on old phones because the laptop does the reading. Python 3.12 is recommended.
 
 ```bash
 python -m venv .venv
@@ -39,7 +44,8 @@ A page with a QR code opens on the computer. Scan it with the phone, which must 
 
 ## Your data
 
-Everything System A stores is kept in `data/`, which is in `.gitignore`:
+- **Phone version:** saved days, page photos and the learned price book are kept in the browser's storage on that phone only.
+- **Laptop version:** everything is kept in `data/`, which is in `.gitignore`:
 
 - photos and scan results (`data/scans/`)
 - the learned price book
@@ -47,11 +53,18 @@ Everything System A stores is kept in `data/`, which is in `.gitignore`:
 
 Keep your book photos out of the repository.
 
+## Project layout
+
+- `web/`: the phone app published to GitHub Pages. `ocr.js` runs PP‑OCR in the browser with onnxruntime‑web (WebGPU when available, otherwise WASM); `engine.js` turns the text into book lines and amounts (a line‑for‑line port of the Python rules, checked by `web/test/parity.mjs`).
+- `system_a/`: the Python version (laptop server, OCR, rules) and the reference for accuracy tests.
+- `scripts/`: accuracy evaluation and the model‑trimming tool.
+
 ## Measuring accuracy
 
 ```bash
 pip install -r requirements-dev.txt
 pytest                                     # rule tests
+node --test "web/test/*.test.mjs"          # JavaScript rule tests
 python scripts/evaluate.py PHOTO TRUTH.csv -v
 ```
 

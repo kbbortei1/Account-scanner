@@ -1,0 +1,656 @@
+// Account Scanner, hosted version: everything runs on the phone.
+// The photo is read in the browser (ocr.js + engine.js); saved days and the price
+// book live in this browser's storage. Nothing is uploaded anywhere.
+import { createOCR } from "./ocr.js";
+import { analyse, PriceBook } from "./engine.js";
+import { wholeAmount, dayCSV } from "./format.js";
+
+const $ = (s) => document.querySelector(s);
+// Preferences are best-effort: a full or blocked localStorage must never stop a scan.
+const store = {
+  get: (k, d = null) => { try { return JSON.parse(localStorage.getItem("as." + k)) ?? d; } catch { return d; } },
+  set: (k, v) => { try { localStorage.setItem("as." + k, JSON.stringify(v)); return true; } catch { return false; } },
+  del: (k) => { try { localStorage.removeItem("as." + k); } catch {} },
+};
+const cedis = (n) => "GH₵ " + (n ?? 0).toLocaleString("en-GH") + ".00";
+const amt = (n) => (n == null ? "—" : n.toLocaleString("en-GH") + ".00");
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const fmtDate = (iso) => new Date(iso + "T12:00").toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+
+// ---- service worker: offline use, and multi-core reading (see sw.js)
+let busy = false;                       // a page is being read right now
+if ("serviceWorker" in navigator && location.protocol === "https:") {
+  navigator.serviceWorker.register("sw.js").then(() => navigator.serviceWorker.ready).then(() => {
+    // The first visit loaded before the worker could add its headers. Reload once so
+    // the reader can use every CPU core, but never in the middle of a scan.
+    let tried = false;
+    try { tried = !!sessionStorage.getItem("as.reloaded"); } catch {}
+    const idle = !busy && !pending && ["start", "intro"].includes(current());
+    if (!globalThis.crossOriginIsolated && !tried && idle) {
+      try { sessionStorage.setItem("as.reloaded", "1"); } catch { return; }
+      location.reload();
+    }
+  }).catch(() => {});
+}
+
+// ---- tiny IndexedDB wrapper: scans (results) and pages (photo of each scan)
+const db = new Promise((ok, fail) => {
+  if (!("indexedDB" in globalThis)) { fail(new Error("This browser cannot store pages.")); return; }
+  const r = indexedDB.open("account-scanner", 1);
+  r.onupgradeneeded = () => { r.result.createObjectStore("scans", { keyPath: "id" }); r.result.createObjectStore("pages"); };
+  r.onsuccess = () => ok(r.result);
+  r.onerror = () => fail(r.error || new Error("Could not open this phone's storage."));
+});
+db.catch(() => {});                      // reported where it is used
+async function idb(stores, mode, fn) {
+  const d = await db;
+  return new Promise((ok, fail) => {
+    const tx = d.transaction(stores, mode);
+    const req = fn(tx);
+    tx.oncomplete = () => ok(req?.result);
+    // a failed request aborts the transaction; an abort can also come on its own (disk full)
+    tx.onabort = () => fail(tx.error || new Error("The phone's storage refused the change (it may be full)."));
+  });
+}
+const putScan = (s) => idb("scans", "readwrite", (tx) => tx.objectStore("scans").put(s));
+const getScan = (id) => idb("scans", "readonly", (tx) => tx.objectStore("scans").get(id));
+const allScans = () => idb("scans", "readonly", (tx) => tx.objectStore("scans").getAll());
+const getPage = (id) => idb("pages", "readonly", (tx) => tx.objectStore("pages").get(id));
+// a new page: its photo and its results are stored together, or not at all
+const addScan = (s, blob) => idb(["scans", "pages"], "readwrite", (tx) => { tx.objectStore("pages").put(blob, s.id); return tx.objectStore("scans").put(s); });
+const deleteScan = (id) => idb(["scans", "pages"], "readwrite", (tx) => { tx.objectStore("pages").delete(id); return tx.objectStore("scans").delete(id); });
+
+const priceBook = () => PriceBook.fromJSON(store.get("pricebook", {}));
+
+// ---- screens. The Android back button goes back one screen; screens that only
+// make sense once (reading, saved) replace their entry instead of adding one.
+const current = () => document.querySelector(".screen.active")?.dataset.screen;
+function show(name, how = "push", extra = {}) {
+  document.querySelectorAll(".screen").forEach((s) => s.classList.toggle("active", s.dataset.screen === name));
+  const state = { screen: name, ...extra };
+  if (how === "push") history.pushState(state, "");
+  else if (how === "replace") history.replaceState(state, "");
+  window.scrollTo(0, 0);
+  if (name !== "results") releasePage();
+  if (name === "start") loadDays();
+}
+window.addEventListener("popstate", (e) => {
+  closeSheet();
+  const st = e.state || {};
+  const name = st.screen || "start";
+  if (name === "results" && st.scan) { if (scan?.id === st.scan && pageReady) show("results", "none", st); else openScan(st.scan, "none"); return; }
+  if (name === "day" && st.day) { openDay(st.day, "none"); return; }
+  if (name === "reading" && busy) { show("reading", "none"); return; }
+  if (name === "review" && pending) { show("review", "none"); return; }
+  show(["start", "intro", "error"].includes(name) ? name : "start", "none");
+});
+document.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => show(b.dataset.go)));
+
+function toast(msg, ms = 1800) {
+  const t = $("#toast"); t.textContent = msg; t.hidden = false;
+  clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), ms);
+}
+function fail(err) { console.error(err); $("#errorText").textContent = err.message || String(err); show("error", "replace"); }
+
+// ---- images: decode, draw, export (with fallbacks for older phones)
+const offscreenOK = (() => {
+  try { return typeof OffscreenCanvas !== "undefined" && "convertToBlob" in OffscreenCanvas.prototype && !!new OffscreenCanvas(1, 1).getContext("2d"); } catch { return false; }
+})();
+function canvasOf(w, h) {
+  if (offscreenOK) return new OffscreenCanvas(w, h);
+  const c = document.createElement("canvas"); c.width = w; c.height = h; return c;
+}
+async function decode(blob) {
+  if (typeof createImageBitmap === "function") { try { return await createImageBitmap(blob); } catch {} }
+  const url = URL.createObjectURL(blob);
+  try { const img = new Image(); img.src = url; await img.decode(); return img; } finally { URL.revokeObjectURL(url); }
+}
+async function toJpeg(c, quality) {
+  const b = await (c.convertToBlob ? c.convertToBlob({ type: "image/jpeg", quality }) : new Promise((ok) => c.toBlob(ok, "image/jpeg", quality)));
+  if (!b) throw new Error("This phone could not save the picture.");
+  return b;
+}
+
+// ---- Start
+$("#today").textContent = new Date().toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" });
+const EMPTY_DAYS = $("#days").innerHTML;
+let showAllDays = false;
+
+async function loadDays() {
+  let scans;
+  try { scans = await allScans(); } catch (e) {
+    $("#days").innerHTML = `<li class="muted">Saved pages can't be shown: ${esc(e.message)}</li>`;
+    return;
+  }
+  const byDay = {};
+  const drafts = [];
+  for (const s of scans) {
+    if (!s.confirmed) { drafts.push(s); continue; }
+    const d = s.result.date.value;
+    const r = (byDay[d] ||= { date: d, total: 0, pages: 0, unchecked: 0, ids: [] });
+    r.total += s.result.total; r.pages++; r.unchecked += s.result.stats.to_check; r.ids.push(s.id);
+  }
+  // drafts: pages read but not saved yet, newest first, so none get lost
+  drafts.sort((a, b) => (a.created < b.created ? 1 : -1));
+  $("#draftsBox").hidden = !drafts.length;
+  $("#drafts").innerHTML = drafts.map((s) => `<li><button data-act="openscan" data-id="${esc(s.id)}"><span>${fmtDate(s.result.date.value)} · read ${esc(timeAgo(s.created))}</span>
+      <span>${cedis(s.result.total)} <b class="st-check">! ${s.result.stats.to_check}</b></span></button></li>`).join("");
+
+  const all = Object.values(byDay).sort((a, b) => (a.date < b.date ? 1 : -1));
+  const days = showAllDays ? all : all.slice(0, 14);
+  if (!all.length) { $("#days").innerHTML = EMPTY_DAYS; return; }
+  $("#days").innerHTML = days.map((d) => `<li><button data-act="openday" data-day="${esc(d.date)}"><span>${fmtDate(d.date)}${d.pages > 1 ? ` · ${d.pages} pages` : ""}</span>
+      <span>${cedis(d.total)} ${d.unchecked ? `<b class="st-check">! ${d.unchecked}</b>` : '<b class="st-ok">✓</b>'}</span></button></li>`).join("")
+    + (all.length > days.length ? `<li><button class="btn link" data-act="alldays">Show all ${all.length} days</button></li>` : "");
+}
+function timeAgo(iso) {
+  const m = Math.round((Date.now() - Date.parse(iso)) / 60000);
+  if (!(m >= 0)) return "";
+  if (m < 60) return m <= 1 ? "just now" : `${m} min ago`;
+  if (m < 60 * 24) return `${Math.round(m / 60)} h ago`;
+  return new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+}
+
+// A day: one page opens straight away; more than one shows the list of pages.
+async function openDay(day, how = "push") {
+  const scans = await dayScans(day).catch(() => []);
+  if (!scans.length) { show("start", how === "none" ? "none" : "replace"); return; }
+  if (scans.length === 1 && how === "push") { openScan(scans[0].id); return; }
+  const sum = summarise(scans);
+  $("#dayTitle").textContent = fmtDate(day);
+  $("#dayTotal").textContent = cedis(sum.total);
+  $("#dayNote").textContent = `${scans.length} page${scans.length > 1 ? "s" : ""}${sum.unchecked ? ` · ${sum.unchecked} not checked` : ""}`;
+  $("#dayPages").innerHTML = scans.map((s, i) => `<li><button data-act="openscan" data-id="${esc(s.id)}"><span>Page ${i + 1} · ${s.result.entries.length} lines</span>
+      <span>${cedis(s.result.total)} ${s.result.stats.to_check ? `<b class="st-check">! ${s.result.stats.to_check}</b>` : '<b class="st-ok">✓</b>'}</span></button></li>`).join("");
+  setCsvLink($("#dayCsvLink"), day, scans);
+  show("day", how, { day });
+}
+
+// First run: explain before the phone asks for the camera.
+$("#scanBtn").addEventListener("click", (e) => {
+  if (!store.get("seenIntro")) { e.preventDefault(); show("intro"); }
+});
+for (const id of ["#cameraInput", "#galleryInput", "#introCameraInput"]) {
+  $(id).addEventListener("change", (e) => {
+    store.set("seenIntro", true);
+    const file = e.target.files[0];
+    e.target.value = "";
+    if (file) reviewPhoto(file);
+  });
+}
+
+// ---- Photo review: quick quality checks before the slow read
+let pending = null, pendingQuality = null, pendingPage = null, pendingFailed = false;
+
+async function reviewPhoto(file) {
+  if (busy) { toast("Still reading the last page. Please wait.", 3000); return; }
+  pending = file; pendingQuality = null; pendingPage = null; pendingFailed = false;
+  show("review", current() === "review" ? "replace" : "push");
+  $("#checks").innerHTML = "<li class='muted'>Checking…</li>";
+  warmUp().catch(() => {});                   // start loading the reader in the background
+  try {
+    // the page image, at most 3000 px (same as the laptop version); decoded once and
+    // kept for the read, so a big photo is not decoded twice
+    const bmp = await decode(file);
+    const W = bmp.width, H = bmp.height;
+    const s = Math.min(1, 3000 / Math.max(W, H));
+    const page = canvasOf(Math.round(W * s), Math.round(H * s));
+    page.getContext("2d").drawImage(bmp, 0, 0, page.width, page.height);
+    bmp.close?.();
+    if (pending !== file) return;             // another photo was chosen meanwhile
+    pendingPage = page;
+    const canvas = $("#preview");
+    const scale = Math.min(1, 900 / Math.max(page.width, page.height));
+    canvas.width = Math.round(page.width * scale); canvas.height = Math.round(page.height * scale);
+    canvas.getContext("2d").drawImage(page, 0, 0, canvas.width, canvas.height);
+    const q = (pendingQuality = { ...quality(page), W, H });
+    const items = [
+      q.sharp >= 300 ? ["✓ Sharp", ""] : ["⚠ Looks blurry. Hold still or wipe the lens.", "bad"],
+      q.mean >= 70 ? ["✓ Bright enough", ""] : ["⚠ Too dark. Move to better light.", "bad"],
+      q.glare < 0.08 ? ["✓ No strong glare", ""] : ["⚠ Glare on the page. Tilt the phone a little.", "bad"],
+      Math.max(W, H) >= 2000 ? [`✓ Big enough (${W}×${H})`, ""] : [`⚠ Small photo (${W}×${H}). Use the camera at full size.`, "bad"],
+    ];
+    $("#checks").innerHTML = items.map(([t, c]) => `<li class="${c}">${t}</li>`).join("");
+    const bad = items.some(([, c]) => c);
+    $("#retakeBtn").className = bad ? "btn primary" : "btn outline";
+    $("#usePhotoBtn").className = bad ? "btn outline" : "btn primary";
+    $("#usePhotoBtn").textContent = bad ? "Use anyway →" : "Use photo →";
+  } catch (e) {
+    if (pending === file) pendingFailed = true;
+    $("#checks").innerHTML = "<li class='bad'>This photo could not be opened. Take it again, or choose another.</li>";
+  }
+}
+
+function quality(src) {
+  const w = 512, h = Math.round((src.height / src.width) * 512);
+  const c = canvasOf(w, h);
+  const ctx = c.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(src, 0, 0, w, h);
+  const d = ctx.getImageData(0, 0, w, h).data;
+  const g = new Float32Array(w * h);
+  let sum = 0, bright = 0;
+  for (let i = 0, j = 0; i < d.length; i += 4, j++) {
+    const v = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    g[j] = v; sum += v; if (v > 250) bright++;
+  }
+  let s = 0, s2 = 0, n = 0;
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const i = y * w + x;
+    const lap = g[i - 1] + g[i + 1] + g[i - w] + g[i + w] - 4 * g[i];
+    s += lap; s2 += lap * lap; n++;
+  }
+  return { sharp: s2 / n - (s / n) ** 2, mean: sum / (w * h), glare: bright / (w * h) };
+}
+
+// Retake keeps the current photo until a new one is actually taken.
+$("#retakeBtn").addEventListener("click", () => $("#cameraInput").click());
+$("#usePhotoBtn").addEventListener("click", () => {
+  if (!pending) { show("start", "replace"); return; }
+  if (!pendingPage) { toast(pendingFailed ? "This photo could not be opened. Take it again." : "Still opening the photo…"); return; }
+  readPhoto(pending, pendingQuality, pendingPage);
+});
+
+// ---- The reader (loaded once, then kept)
+let ocrPromise = null;
+function warmUp(progress) {
+  if (!ocrPromise) {
+    ocrPromise = createOCR({ base: "./", onProgress: (stage, p) => { warmUp.last = [stage, p]; warmUp.listener?.(stage, p); } })
+      .catch((e) => { ocrPromise = null; throw e; });
+  }
+  if (progress) { warmUp.listener = progress; if (warmUp.last) progress(...warmUp.last); }
+  return ocrPromise;
+}
+
+const STAGES = ["loading", "detect", "read", "totals"];
+function setStage(stage) {
+  const idx = STAGES.indexOf(stage);
+  document.querySelectorAll("#steps li").forEach((li) => {
+    const i = STAGES.indexOf(li.dataset.stage);
+    li.className = i < idx ? "done" : i === idx ? "now" : "";
+  });
+}
+let shown = 0;
+function bump(p) { shown = Math.max(shown, p); $("#progressBar").style.width = Math.round(shown * 100) + "%"; }
+
+async function readPhoto(file, q, page) {
+  if (busy) { show("reading", "replace"); return; }
+  busy = true;
+  releasePage();
+  show("reading", "replace");                 // Back from here goes to the start, not to this photo again
+  shown = 0; bump(0.02);
+  const src = $("#preview"), dst = $("#readingThumb");
+  dst.width = src.width; dst.height = src.height; dst.getContext("2d").drawImage(src, 0, 0);
+  const firstTime = !store.get("readerCached");
+  $("#readingNote").textContent = firstTime
+    ? "First time only: downloading the reader (about 25 MB). After this it works offline."
+    : "Keep this screen open. It takes about 15–60 seconds, depending on the phone.";
+  try {
+    setStage("loading");
+    const ocr = await warmUp((stage, p) => { if (stage === "loading") bump(0.02 + p * 0.18); });
+    store.set("readerCached", true);
+    $("#readingNote").textContent = "Keep this screen open. It takes about 15–60 seconds, depending on the phone.";
+
+    const t0 = performance.now();
+    const res = await ocr.read(page, (stage, p) => { setStage(stage); bump(0.2 + p * 0.75); });
+    setStage("totals");
+    const takenAt = file.lastModified ? new Date(file.lastModified) : new Date();
+    const result = analyse(res.tokens, res.width, res.height, { takenAt, book: priceBook() });
+    result.warnings = [...qualityWarnings(q), ...result.warnings];
+    result.stats.ocr_seconds = Math.round((performance.now() - t0) / 100) / 10;
+    result.stats.backend = ocr.backend;
+
+    const id = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14) + "-" + Math.random().toString(36).slice(2, 6);
+    const blob = await toJpeg(page, 0.88);
+    const s = { id, created: new Date().toISOString(), confirmed: false, result };
+    await addScan(s, blob);
+    store.set("openScan", id);
+    if (pending === file) { pending = null; pendingPage = null; }
+    bump(1);
+    busy = false;
+    if (current() === "reading") await openResults(s, "replace");
+    else { toast("The page has been read. Find it under “Not saved yet”.", 4000); if (current() === "start") loadDays(); }
+  } catch (e) {
+    busy = false;
+    fail(new Error("Could not read the photo: " + (e.message || e)));
+  }
+}
+
+function qualityWarnings(q) {
+  if (!q) return [];
+  const w = [];
+  if (Math.max(q.W, q.H) < 1600) w.push({ code: "small", severity: "warn", message: "The photo is small. Use the phone's camera at full resolution." });
+  if (q.sharp < 300) w.push({ code: "blur", severity: "warn", message: "The photo looks blurry. Hold the phone still, or wipe the lens." });
+  if (q.mean < 70) w.push({ code: "dark", severity: "warn", message: "The photo is dark. Move to better light." });
+  if (q.glare >= 0.08) w.push({ code: "glare", severity: "info", message: "There is glare on the page. Tilt the phone a little." });
+  return w;
+}
+
+// ---- Results & correction
+let scan = null, tab = "check", pageBitmap = null, pageReady = false;
+const cropCache = new Map();
+
+function releasePage() {
+  cropCache.forEach((u) => URL.revokeObjectURL(u)); cropCache.clear();
+  pageBitmap?.close?.(); pageBitmap = null; pageReady = false;
+}
+
+async function openScan(id, how = "push") {
+  let s = null;
+  try { s = await getScan(id); } catch (e) { toast("Could not open that page: " + e.message, 4000); return; }
+  if (s) await openResults(s, how);
+  else { toast("That page is no longer on this phone."); if (how === "none") show("start", "none"); }
+}
+
+async function openResults(s, how = "push") {
+  releasePage();
+  if (scan?.id !== s.id) $("#cashInput").value = "";
+  scan = s; tab = toCheck().length ? "check" : "all";
+  show("results", how, { scan: s.id });
+  pageReady = true;
+  render();                                   // the figures never wait for the photo
+  try {
+    const blob = await getPage(s.id);
+    const bmp = blob ? await decode(blob) : null;
+    if (bmp && scan === s && current() === "results" && !pageBitmap) { pageBitmap = bmp; fillCrops(); } else bmp?.close?.();
+  } catch { toast("The photo of this page could not be opened. The figures are fine.", 3500); }
+}
+const entries = () => scan.result.entries;
+const toCheck = () => entries().filter((e) => e.status === "check");
+
+function recount() {
+  const r = scan.result;
+  r.total = r.entries.filter((e) => e.status !== "excluded" && e.amount != null).reduce((a, e) => a + e.amount, 0);
+  r.stats.to_check = r.entries.filter((e) => e.status === "check").length;
+  r.stats.lines = r.entries.length;
+}
+
+function render() {
+  const r = scan.result;
+  $("#dateChip").textContent = "📅 " + fmtDate(r.date.value) + " ✎";
+  $("#dateSource").textContent = { page: "read from the page", "page (year from photo date)": "from the page; year from photo date", photo: "from the photo's date", user: "set by you" }[r.date.source] || r.date.source;
+  const nCheck = toCheck().length;
+  $("#total").textContent = cedis(r.total);
+  $("#totalNote").textContent = nCheck ? `${nCheck} to check · ${entries().length - nCheck} ok` : "All lines checked ✓";
+  $("#nCheck").textContent = nCheck; $("#nAll").textContent = entries().length;
+  $("#tabCheck").setAttribute("aria-selected", tab === "check"); $("#tabAll").setAttribute("aria-selected", tab === "all");
+  $("#checkList").hidden = tab !== "check"; $("#allList").hidden = tab !== "all";
+  $("#warnings").innerHTML = (r.warnings || []).map((w) => `<div class="warn">⚠ ${esc(w.message)}</div>`).join("");
+  $("#saveBtn").textContent = scan.confirmed ? "Save changes" : "Confirm & save";
+  renderCheck(); renderAll(); updateCash(); fillCrops();
+}
+
+// Crops of each line, cut from the saved page photo on the phone.
+function cropUrl(e) {
+  if (!e.bbox || !pageBitmap) return Promise.resolve("");
+  if (cropCache.has(e.id)) return Promise.resolve(cropCache.get(e.id));
+  let [x0, y0, x1, y1] = e.bbox;
+  const same = entries().filter((x) => x.bbox && x.column === e.column).map((x) => x.bbox);
+  if (same.length) {   // widen to the whole column so name, qty and amount are all in view
+    const k = Math.floor(same.length / 10);
+    x0 = Math.min(x0, same.map((b) => b[0]).sort((a, b) => a - b)[k]);
+    x1 = Math.max(x1, same.map((b) => b[2]).sort((a, b) => a - b)[same.length - 1 - k]);
+  }
+  const pad = 30;
+  x0 = Math.max(0, x0 - pad); y0 = Math.max(0, y0 - pad);
+  x1 = Math.min(pageBitmap.width, x1 + pad); y1 = Math.min(pageBitmap.height, y1 + pad);
+  const scale = Math.min(1, 720 / (x1 - x0));
+  const c = canvasOf(Math.round((x1 - x0) * scale), Math.round((y1 - y0) * scale));
+  c.getContext("2d").drawImage(pageBitmap, x0, y0, x1 - x0, y1 - y0, 0, 0, c.width, c.height);
+  const forBitmap = pageBitmap;
+  return toJpeg(c, 0.85).then((b) => {
+    if (forBitmap !== pageBitmap) return "";  // the page was closed meanwhile
+    const u = URL.createObjectURL(b); cropCache.set(e.id, u); return u;
+  }).catch(() => "");
+}
+function fillCrops() {
+  if (!pageBitmap) return;
+  document.querySelectorAll("img[data-crop]").forEach((img) => {
+    const e = entries().find((x) => x.id === img.dataset.crop);
+    if (e) cropUrl(e).then((u) => { if (u) img.src = u; else img.remove(); });
+  });
+}
+
+function renderCheck() {
+  const list = toCheck();
+  if (!list.length) {
+    $("#checkList").innerHTML = `<div class="alldone">All checked ✓<br><span class="muted small">Look over “All”, then save.</span></div>`;
+    return;
+  }
+  $("#checkList").innerHTML = list.map((e, i) => {
+    const alts = e.alternatives.length ? e.alternatives : e.amount != null ? [{ amount: e.amount, reason: "as read" }] : [];
+    const chips = alts.slice(0, 3).map((a, j) =>
+      `<button data-act="pick" data-id="${esc(e.id)}" data-amount="${a.amount}" class="${j === 0 ? "best" : ""}">${amt(a.amount)}<span class="reason">${esc(shortReason(a.reason))}</span></button>`).join("");
+    return `<div class="card ${i === 0 ? "current" : ""}" id="card-${esc(e.id)}">
+      <div class="meta"><span>Column ${e.column} · line ${e.row}</span><span>${i + 1} of ${list.length}</span></div>
+      ${e.bbox ? `<img class="crop" data-crop="${esc(e.id)}" alt="Photo of this line">` : ""}
+      <div class="name">${esc(e.item)}${e.qty ? ` <span class="muted">×${e.qty}</span>` : ""}</div>
+      <div class="why">⚠ ${esc(e.reasons.join(" · ") || "please check")}${e.raw_amount ? ` <span class="muted">(read “${esc(e.raw_amount)}”)</span>` : ""}</div>
+      <div class="chips">${chips}<button data-act="edit" data-id="${esc(e.id)}" aria-label="Type the amount">Edit</button></div>
+      <div class="actions"><button class="btn outline" data-act="exclude" data-id="${esc(e.id)}">Not a sale</button>
+      <button class="btn link" data-act="skip" data-id="${esc(e.id)}">Skip</button></div></div>`;
+  }).join("");
+}
+const shortReason = (r) => ({ "read as written": "as written", "decimal point missing (…00 = .00)": "no dot", "whole number written without .00": "whole", "usual price for this item": "usual price", "written as whole cedis after a dash": "whole" }[r] || r.replace(/^'(\d)' may be a '(\d)'$/, "$1→$2").slice(0, 22));
+
+function renderAll() {
+  const cols = {};
+  for (const e of entries()) (cols[e.column] ||= []).push(e);
+  let html = "";
+  for (const [c, list] of Object.entries(cols)) {
+    const sub = list.filter((e) => e.status !== "excluded").reduce((a, e) => a + (e.amount || 0), 0);
+    html += `<div class="col-head"><span>${c === "0" ? "Added by hand" : "Column " + c}</span><span>${amt(sub)}</span></div>`;
+    html += list.map((e) => `<button class="line ${e.status}" data-act="edit" data-id="${esc(e.id)}">
+      <span class="n">${e.row}</span><span class="item">${esc(e.item)}</span><span class="q">${e.qty ? "×" + e.qty : ""}</span>
+      <span class="amt">${amt(e.amount)}</span><span>${e.status === "check" ? '<b class="st-check" aria-label="to check">⚠</b>' : e.status === "excluded" ? "–" : '<b class="st-ok" aria-label="checked">✓</b>'}</span></button>`).join("");
+  }
+  html += `<button class="btn outline" data-act="add">+ Add a missed line</button>`;
+  $("#allList").innerHTML = html;
+}
+
+$("#tabCheck").addEventListener("click", () => { tab = "check"; render(); });
+$("#tabAll").addEventListener("click", () => { tab = "all"; render(); });
+
+document.addEventListener("click", async (ev) => {
+  const el = ev.target.closest("[data-act]");
+  if (!el) return;
+  const act = el.dataset.act;
+  if (act === "openday") { openDay(el.dataset.day); return; }
+  if (act === "openscan") { openScan(el.dataset.id); return; }
+  if (act === "alldays") { showAllDays = true; loadDays(); return; }
+  if (!scan || current() !== "results") return;
+  const id = el.dataset.id;
+  const e = entries().find((x) => x.id === id);
+  if (act === "pick") await saveEntry(e, { amount: +el.dataset.amount, status: +el.dataset.amount === e.amount ? "ok" : "corrected" }, true);
+  else if (act === "exclude") await saveEntry(e, { status: "excluded" }, true);
+  else if (act === "skip") document.getElementById("card-" + id)?.nextElementSibling?.scrollIntoView({ behavior: "smooth", block: "center" });
+  else if (act === "edit") openSheet(e);
+  else if (act === "add") openSheet(null);
+});
+
+// Every change is written to the phone at once; if that fails, the change is undone
+// on screen too, so what you see is always what is stored.
+async function commit(change, undo) {
+  const before = scan.result.total;
+  change(); recount();
+  try { await putScan(scan); } catch (err) {
+    undo(); recount(); render();
+    toast("Not saved: " + err.message, 4000);
+    return null;
+  }
+  render();
+  return scan.result.total - before;
+}
+async function saveEntry(e, change, next) {
+  const old = { ...e };
+  const diff = await commit(() => Object.assign(e, change), () => { for (const k of Object.keys(e)) delete e[k]; Object.assign(e, old); });
+  if (diff == null) return;
+  toast(diff ? `✓ Total ${diff > 0 ? "+" : "−"}${amt(Math.abs(diff))}` : "✓ Saved");
+  if (next) $("#checkList .card")?.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+// ---- Edit sheet
+let editing = null;
+function openSheet(e) {
+  editing = e;
+  $("#sheetItem").value = e ? e.item : "";
+  $("#sheetQty").value = e?.qty ?? "";
+  $("#sheetAmount").value = e?.amount ?? "";
+  const img = $("#sheetCrop");
+  img.hidden = true;
+  if (e && e.bbox) cropUrl(e).then((u) => { if (u && editing === e) { img.src = u; img.hidden = false; } });
+  $("#sheetExclude").hidden = !e;
+  $("#sheet").hidden = false;
+  setTimeout(() => (e ? $("#sheetAmount") : $("#sheetItem")).focus(), 50);
+}
+function closeSheet() { $("#sheet").hidden = true; editing = null; }
+$("#sheetCancel").addEventListener("click", closeSheet);
+$("#sheet").addEventListener("click", (ev) => { if (ev.target.id === "sheet") closeSheet(); });
+$("#sheetExclude").addEventListener("click", async () => { const e = editing; closeSheet(); if (e) await saveEntry(e, { status: "excluded" }); });
+$("#sheetSave").addEventListener("click", async () => {
+  const amount = wholeAmount($("#sheetAmount").value);
+  if (amount == null) { toast($("#sheetAmount").value.trim() ? "Amounts are whole cedis, like 45 or 45.00" : "Type the amount", 3000); return; }
+  const qtyText = $("#sheetQty").value.trim();
+  const qty = qtyText === "" ? null : /^\d{1,5}$/.test(qtyText) && +qtyText > 0 ? +qtyText : NaN;
+  if (Number.isNaN(qty)) { toast("Qty is a whole number, like 2", 3000); return; }
+  const body = { item: $("#sheetItem").value.trim() || "?", qty, amount };
+  const e = editing; closeSheet();
+  if (e) { await saveEntry(e, { ...body, status: body.amount === e.amount && e.status === "ok" ? "ok" : "corrected" }); return; }
+  const n = entries().filter((x) => x.id.startsWith("added")).length + 1;
+  const line = { id: `added${n}`, column: 0, row: n, ...body, raw_amount: null, alternatives: [], status: "added",
+    reasons: ["added by hand"], confidence: 1, bbox: null, special: null };
+  if (await commit(() => entries().push(line), () => entries().splice(entries().indexOf(line), 1)) != null) toast("✓ Line added");
+});
+
+// ---- Date
+$("#dateChip").addEventListener("click", () => {
+  const inp = $("#dateInput"); inp.value = scan.result.date.value; inp.hidden = false;
+  try { inp.showPicker ? inp.showPicker() : inp.focus(); } catch { inp.focus(); }
+});
+$("#dateInput").addEventListener("change", async (ev) => {
+  ev.target.hidden = true;
+  if (!ev.target.value) return;
+  const r = scan.result, oldDate = r.date, oldWarnings = r.warnings;
+  await commit(() => {
+    r.date = { ...r.date, value: ev.target.value, source: "user" };
+    r.warnings = r.warnings.filter((w) => w.code !== "no_date");
+  }, () => { r.date = oldDate; r.warnings = oldWarnings; });
+});
+
+// ---- Cash at hand
+function updateCash() {
+  const text = $("#cashInput").value.trim();
+  if (!text) { $("#cashDiff").textContent = ""; return; }
+  const v = wholeAmount(text);
+  if (v == null) { $("#cashDiff").textContent = "Type whole cedis, like 450"; return; }
+  const d = v - scan.result.total;
+  $("#cashDiff").textContent = d === 0 ? "Matches the total ✓" : `Difference: ${d > 0 ? "+" : "−"}${cedis(Math.abs(d))}`;
+}
+$("#cashInput").addEventListener("input", updateCash);
+
+// ---- Delete a page (a bad photo, or one scanned twice)
+$("#deleteBtn").addEventListener("click", async () => {
+  if (!scan || !confirm("Delete this page and its photo from this phone?")) return;
+  try { await deleteScan(scan.id); } catch (e) { toast("Could not delete: " + e.message, 4000); return; }
+  if (store.get("openScan") === scan.id) store.del("openScan");
+  scan = null;
+  toast("Page deleted");
+  show("start", "replace");
+});
+
+// ---- Save
+let saving = false;
+$("#saveBtn").addEventListener("click", async () => {
+  if (saving) return;
+  const n = toCheck().length;
+  if (n && !confirm(`${n} line${n > 1 ? "s" : ""} not checked yet. Save anyway?`)) { tab = "check"; render(); return; }
+  saving = true; $("#saveBtn").disabled = true;
+  const s = scan;
+  // a page teaches the price book once, and only after it is safely stored
+  const learn = !(s.learned ?? s.confirmed);
+  const was = { confirmed: s.confirmed, confirmed_at: s.confirmed_at, learned: s.learned };
+  s.confirmed = true; s.confirmed_at = new Date().toISOString(); s.learned = true;
+  try {
+    await putScan(s);
+  } catch (err) {
+    Object.assign(s, was);
+    toast("Not saved: " + err.message, 4000);
+    saving = false; $("#saveBtn").disabled = false;
+    return;
+  }
+  if (learn) {
+    const book = priceBook();
+    for (const e of s.result.entries) {
+      if (["ok", "corrected", "added"].includes(e.status) && e.amount && e.item && e.item !== "?") book.add(e.item, e.amount / (e.qty || 1));
+    }
+    store.set("pricebook", book.toJSON());     // best-effort: only a hint for later pages
+  }
+  if (store.get("openScan") === s.id) store.del("openScan");
+  saving = false; $("#saveBtn").disabled = false;
+
+  // the day's figures: every saved page with this date, so screen, copy and CSV agree
+  const day = s.result.date.value;
+  const scans = await dayScans(day).catch(() => [s]);
+  const sum = summarise(scans);
+  const r = s.result;
+  $("#savedTitle").textContent = "Saved: " + fmtDate(day);
+  $("#savedTotal").textContent = cedis(sum.total);
+  const corrected = r.entries.filter((e) => e.status === "corrected").length, excl = r.entries.filter((e) => e.status === "excluded").length;
+  $("#savedNote").textContent = (scans.length > 1 ? `Day total of ${scans.length} pages (this page ${cedis(r.total)}). ` : "")
+    + `${r.entries.length} lines · ${corrected} corrected · ${excl} not a sale${n ? ` · ${n} unchecked` : ""}`;
+  setCsvLink($("#csvLink"), day, scans);
+  savedDay = { day, total: sum.total, pages: scans.length };
+  show("saved", "replace");
+});
+let savedDay = null;
+
+const dayScans = async (day) => (await allScans()).filter((s) => s.confirmed && s.result.date.value === day).sort((a, b) => (a.id < b.id ? -1 : 1));
+const summarise = (scans) => ({
+  total: scans.reduce((a, s) => a + s.result.total, 0),
+  unchecked: scans.reduce((a, s) => a + s.result.stats.to_check, 0),
+});
+
+function setCsvLink(link, day, scans) {
+  if (link.href.startsWith("blob:")) URL.revokeObjectURL(link.href);
+  link.href = URL.createObjectURL(new Blob(["\ufeff" + dayCSV(day, scans)], { type: "text/csv;charset=utf-8" }));
+  link.download = `account-scanner-${day}.csv`;
+}
+
+$("#copyTotalBtn").addEventListener("click", async () => {
+  if (!savedDay) return;
+  const text = `${fmtDate(savedDay.day)} total: ${cedis(savedDay.total)}${savedDay.pages > 1 ? ` (${savedDay.pages} pages)` : ""}`;
+  try { await navigator.clipboard.writeText(text); toast("Copied"); } catch { prompt("Copy this:", text); }
+});
+
+// ---- Start-up: reopen an unsaved page if the browser was closed mid-check
+(async function resume() {
+  history.replaceState({ screen: "start" }, "");
+  show("start", "none");          // never leave the screen blank while storage opens
+  // Developer test hook (local only): ?demo=<image url> runs the real flow on that image.
+  const params = new URLSearchParams(location.search);
+  const demo = params.get("demo");
+  if (demo && ["localhost", "127.0.0.1"].includes(location.hostname)) {
+    const blob = await (await fetch(demo)).blob();
+    const file = new File([blob], "demo.png", { type: blob.type, lastModified: Date.parse("2026-12-19T09:30:00Z") });
+    await reviewPhoto(file);
+    await readPhoto(file, pendingQuality, pendingPage);
+    document.title = "DONE " + (scan ? scan.result.total : "error");
+    if (params.get("post")) {
+      await fetch(params.get("post"), { method: "POST", body: JSON.stringify(scan ? scan.result : { error: $("#errorText").textContent }) });
+    }
+    return;
+  }
+  const direct = params.get("scan") || store.get("openScan");
+  const s = direct ? await getScan(direct).catch(() => null) : null;
+  if (s && !s.confirmed && current() === "start") await openResults(s);
+  // Developer check (local only): ?probe=<url> reports what is on screen a moment later.
+  if (params.get("probe") && ["localhost", "127.0.0.1"].includes(location.hostname)) {
+    await new Promise((ok) => setTimeout(ok, 3000));
+    const imgs = [...document.querySelectorAll(".screen.active img.crop")];
+    await fetch(params.get("probe"), { method: "POST", body: JSON.stringify({
+      screen: current(), scan: scan?.id, total: scan?.result.total, crops: imgs.length,
+      cropsLoaded: imgs.filter((i) => i.src.startsWith("blob:") && i.complete && i.naturalWidth > 0).length,
+      drafts: document.querySelectorAll("#drafts li").length, days: document.querySelectorAll("#days button").length,
+      draftText: [...document.querySelectorAll("#drafts li")].map((li) => li.textContent.replace(/\s+/g, " ").trim()),
+    }) });
+  }
+})();

@@ -1,0 +1,30 @@
+// Small helpers shared by the app and its tests (no page or storage access here).
+
+// Amounts in the book are whole cedis. Accept "1250", "1,250" or "1250.00"; refuse
+// anything else (like "12.50") instead of guessing what was meant.
+export function wholeAmount(value) {
+  const m = /^(?:GH₵|GHS|₵)?\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.0{1,2})?$/i.exec(String(value ?? "").trim());
+  if (!m) return null;
+  const n = Number(m[1].replace(/,/g, ""));
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+// A cell starting with = + - @ would run as a formula in a spreadsheet: make it plain text.
+export function csvCell(v) {
+  let s = String(v ?? "");
+  if (/^[\s\u0000-\u001f]*[=+\-@]/.test(s)) s = "'" + s;
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+export function dayCSV(day, scans) {
+  const rows = [["date", "page", "column", "row", "item", "qty", "amount", "status", "ocr_reading", "flag_reason"]];
+  let total = 0;
+  scans.forEach((s, i) => {
+    for (const e of s.result.entries) {
+      if (e.status !== "excluded" && e.amount != null) total += e.amount;
+      rows.push([day, i + 1, e.column, e.row, e.item, e.qty ?? "", e.amount == null ? "" : `${e.amount}.00`, e.status, e.raw_amount ?? "", e.reasons.join("; ")]);
+    }
+  });
+  rows.push([day, "", "", "", "TOTAL", "", `${total}.00`, "", "", ""]);
+  return rows.map((r) => r.map(csvCell).join(",")).join("\r\n") + "\r\n";
+}
+

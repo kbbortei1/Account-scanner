@@ -1,0 +1,11 @@
+{
+  "name": "Account Scanner",
+  "short_name": "Scanner",
+  "description": "Photograph a handwritten sales book and get the day's total. Reads on your phone; photos never leave it.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f4f7fc",
+  "theme_color": "#174fc4",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}
