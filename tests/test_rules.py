@@ -235,3 +235,20 @@ def test_raised_dot_amount_gets_a_second_reading_spot():
 def test_unsure_or_implausible_second_reading_is_ignored(raw, second):
     alone = _read_twice(raw)
     assert _read_twice(raw, second) == alone
+
+
+@pytest.mark.parametrize("rows", [
+    [("Bread (2)", [("6.00", 700, 830), ("12.00", 900, 1030)])],          # price of one, then the line total
+    [("Bread", [("2", 620, 660), ("6.00", 700, 830), ("12.00", 900, 1030)])],
+    [("Bread (2) 6.00", [("12.00", 900, 1030)])],
+])
+def test_the_amount_at_the_end_of_the_line_is_its_total(rows):
+    r = _page(rows)
+    bread = next(e for e in r["entries"] if e["item"] == "Bread")
+    assert (bread["amount"], bread["qty"]) == (12, 2)
+    assert r["total"] == 12 + 6 * 5 and not any(e["item"] == "?" for e in r["entries"])
+
+
+def test_amounts_are_never_multiplied():
+    from system_a.amounts import parse_amount
+    assert 28 not in [c.value for c in parse_amount("14.00x2").candidates]

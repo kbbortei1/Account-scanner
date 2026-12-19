@@ -565,7 +565,7 @@ function renderCheck() {
     return `<div class="card ${i === 0 ? "current" : ""}" id="card-${esc(e.id)}">
       <div class="meta"><span>Column ${e.column} · line ${e.row}</span><span>${i + 1} of ${list.length}</span></div>
       ${e.bbox ? `<img class="crop" data-crop="${esc(e.id)}" alt="Photo of this line">` : ""}
-      <div class="name">${esc(e.item)}${e.qty > 1 ? ` <span class="muted">×${e.qty}</span>` : ""}</div>
+      <div class="name">${esc(e.item)}${e.qty > 1 ? ` <span class="muted">(${e.qty})</span>` : ""}</div>
       <div class="why">${esc(e.reasons.join(" · ") || "please check")}${e.raw_amount ? ` <span class="muted">(read “${esc(e.raw_amount)}”)</span>` : ""}</div>
       <div class="chips">${chips}<button data-act="edit" data-id="${esc(e.id)}" aria-label="Type the amount">Edit</button></div>
       <div class="actions"><button class="btn outline" data-act="exclude" data-id="${esc(e.id)}">Not a sale</button>
@@ -582,7 +582,7 @@ function renderAll() {
     const sub = list.filter((e) => e.status !== "excluded").reduce((a, e) => a + (e.amount || 0), 0);
     html += `<div class="col-head"><span>${c === "0" ? "Added by hand" : "Column " + c}</span><span>${amt(sub)}</span></div>`;
     html += list.map((e) => `<button class="line ${e.status}" data-act="edit" data-id="${esc(e.id)}">
-      <span class="n">${e.row}</span><span class="item">${esc(e.item)}</span><span class="q">${e.qty > 1 ? "×" + e.qty : ""}</span>
+      <span class="n">${e.row}</span><span class="item">${esc(e.item)}</span><span class="q">${e.qty > 1 ? `(${e.qty})` : ""}</span>
       <span class="amt">${amt(e.amount)}</span><span>${e.status === "check" ? '<b class="st-check" aria-label="to check">!</b>' : e.status === "excluded" ? "–" : '<b class="st-ok" aria-label="checked"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"/></svg></b>'}</span></button>`).join("");
   }
   html += `<button class="btn outline" data-act="add">+ Add a missed line</button>`;

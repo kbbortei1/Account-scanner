@@ -319,9 +319,35 @@ def build_layout(tokens: list[Token], width: int, height: int) -> PageLayout:
         if a.qty is not None and line["qty"] is None:
             line["qty"] = a.qty
 
-    # --- a lone short number left between a name and its amount is the quantity
+    # --- the amount at the end of the row is the line's total. The book always writes
+    # what the customer paid last ("Bread (2) 6.00 ... 12.00" is 12.00): nothing is multiplied.
+    for line in merged:
+        at = line["amount_token"]
+        if at is None:
+            continue
+        first = line["frags"][0].token
+        end = None
+        for ai, a in enumerate(amounts):
+            if ai in taken_amounts or a.token is at or not _MONEY_RAW.search(a.amount_raw or ""):
+                continue
+            if a.token.x0 < at.x1 - 0.25 * h or a.token.x0 - at.x1 > 0.7 * width:
+                continue
+            if col_of(a.token) != col_of(first) or abs(geo.row_offset(at, a.token)) > 0.5 * h:
+                continue
+            if end is None or a.token.x0 > amounts[end].token.x0:
+                end = ai
+        if end is not None:
+            taken_amounts.add(end)
+            a = amounts[end]
+            line["amount_raw"], line["dash"], line["amount_token"] = a.amount_raw, a.dash_before_amount, a.token
+
+    # --- numbers left between a name and its amount: a lone short one is the quantity,
+    # a money-shaped one is the price of one (shown in some books); neither is added again
     for ai, a in enumerate(amounts):
-        if ai in taken_amounts or _MONEY_RAW.search(a.amount_raw or "") or len((a.amount_raw or "").strip()) > 2:
+        if ai in taken_amounts:
+            continue
+        money = bool(_MONEY_RAW.search(a.amount_raw or ""))
+        if not money and len((a.amount_raw or "").strip()) > 2:
             continue
         for line in merged:
             at, last = line["amount_token"], line["frags"][-1].token
@@ -332,6 +358,8 @@ def build_layout(tokens: list[Token], width: int, height: int) -> PageLayout:
             if abs(geo.row_offset(last, a.token)) > 0.75 * h or abs(geo.row_offset(at, a.token)) > 0.75 * h:
                 continue
             taken_amounts.add(ai)
+            if money:
+                break
             digits = re.sub(r"\D", "", a.amount_raw or "")
             if line["qty"] is None and digits and 0 < int(digits) <= 20:
                 line["qty"] = 1 if digits == "10" else int(digits)   # "(1)" is often read as "10"

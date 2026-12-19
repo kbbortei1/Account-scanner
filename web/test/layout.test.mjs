@@ -31,3 +31,17 @@ test("a raised-dot amount gets a second-reading spot", () => {
   const spot = Object.fromEntries(r.entries.map((e) => [e.item, e.spot]));
   assert.ok(spot.Soap && spot.Rice);
 });
+
+test("the amount at the end of the line is its total (nothing multiplied)", () => {
+  for (const rows of [
+    [["Bread (2)", [["6.00", 700, 830], ["12.00", 900, 1030]]]],
+    [["Bread", [["2", 620, 660], ["6.00", 700, 830], ["12.00", 900, 1030]]]],
+    [["Bread (2) 6.00", [["12.00", 900, 1030]]]],
+  ]) {
+    const r = page(rows);
+    const bread = r.entries.find((e) => e.item === "Bread");
+    assert.deepEqual([bread.amount, bread.qty], [12, 2], JSON.stringify(rows));
+    assert.equal(r.total, 12 + 6 * 5);
+    assert.ok(!r.entries.some((e) => e.item === "?"));
+  }
+});

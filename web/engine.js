@@ -249,7 +249,6 @@ export function looksLikeAmount(text) {
 }
 
 const CLEAN_FORMAT = new RegExp(`^[${WS}]*\\p{Nd}{1,6}\\.00[${WS}]*$`, "u");
-const TIMES_N = new RegExp(`[xX×][${WS}]*\\p{Nd}`, "u");
 
 /** Ranked readings of a handwritten amount, in whole cedis. */
 export function parseAmount(raw) {
@@ -284,12 +283,8 @@ export function parseAmount(raw) {
         notes.push(`unusual pesewas .${t2}`);
       }
       if (tail.length > 2) {
+        // e.g. "14.00x2": the book already writes the line total, so it is never multiplied
         notes.push(`extra marks after the amount ('${tail.slice(2)}')`);
-        if (TIMES_N.test(raw) || /^00[7xX]\p{Nd}$/u.test(tail)) {
-          const last = tail.slice(-1);
-          const mult = isDigit(last) ? pyInt(last) : 1;
-          if (mult > 1) add(value * mult, 0.35, `written as ${value}.00 x${mult}`);
-        }
       }
     }
   } else {
@@ -308,6 +303,12 @@ export function parseAmount(raw) {
     } else {
       add(pyInt(d), 0.6, "whole number written without .00");
     }
+  }
+
+  // a squiggle read as "w"/"n" may be one 0, not two ("30n0" = 30.00)
+  if (chars(raw).some((ch) => has(DOUBLE_ZERO, ch))) {
+    const single = chars(raw).map((ch) => (has(DOUBLE_ZERO, ch) ? "0" : ch)).join("");
+    for (const c of parseAmount(single).candidates) add(c.value, 0.7 * c.prior, "squiggle read as one 0");
   }
 
   // one-digit swaps of easily confused digits, as low-prior alternatives
@@ -877,15 +878,39 @@ export function buildLayout(tokensIn, width, height) {
     if (a.qty !== null && line.qty === null) line.qty = a.qty;
   }
 
-  // --- a lone short number left between a name and its amount is the quantity
+  // --- the amount at the end of the row is the line's total. The book always writes
+  // what the customer paid last ("Bread (2) 6.00 ... 12.00" is 12.00): nothing is multiplied.
+  for (const line of merged) {
+    const at = line.amountToken;
+    if (at === null) continue;
+    const first = line.frags[0].token;
+    let end = null;
+    amounts.forEach((a, ai) => {
+      if (takenAmounts.has(ai) || a.token === at || !isMoney(a.amountRaw)) return;
+      if (a.token.x0 < at.x1 - 0.25 * h || a.token.x0 - at.x1 > 0.7 * width) return;
+      if (colOf(a.token) !== colOf(first) || Math.abs(geo.rowOffset(at, a.token)) > 0.5 * h) return;
+      if (end === null || a.token.x0 > amounts[end].token.x0) end = ai;
+    });
+    if (end !== null) {
+      takenAmounts.add(end);
+      const a = amounts[end];
+      line.amountRaw = a.amountRaw; line.dash = a.dashBeforeAmount; line.amountToken = a.token;
+    }
+  }
+
+  // --- numbers left between a name and its amount: a lone short one is the quantity,
+  // a money-shaped one is the price of one (shown in some books); neither is added again
   amounts.forEach((a, ai) => {
-    if (takenAmounts.has(ai) || isMoney(a.amountRaw) || cpLen(pyStrip(a.amountRaw || "")) > 2) return;
+    if (takenAmounts.has(ai)) return;
+    const money = isMoney(a.amountRaw);
+    if (!money && cpLen(pyStrip(a.amountRaw || "")) > 2) return;
     for (const line of merged) {
       const at = line.amountToken, last = line.frags[line.frags.length - 1].token;
       if (at === null || at === last || a.token === at) continue;
       if (!(last.x1 - 0.5 * h < a.token.cx && a.token.cx < at.x0 + 0.5 * h)) continue;
       if (Math.abs(geo.rowOffset(last, a.token)) > 0.75 * h || Math.abs(geo.rowOffset(at, a.token)) > 0.75 * h) continue;
       takenAmounts.add(ai);
+      if (money) break;
       const digits = [...(a.amountRaw || "")].filter((c) => ND.test(c)).join("");   // Python \D
       if (line.qty === null && digits && pyInt(digits) > 0 && pyInt(digits) <= 20) {
         line.qty = digits === "10" ? 1 : pyInt(digits);   // "(1)" is often read as "10"

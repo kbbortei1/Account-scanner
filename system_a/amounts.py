@@ -120,11 +120,8 @@ def parse_amount(raw: str) -> AmountReading:
                 add(value, 0.7, f"pesewas read as .{tail[:2]}, book always uses .00")
                 notes.append(f"unusual pesewas .{tail[:2]}")
             if len(tail) > 2:
+                # e.g. "14.00x2": the book already writes the line total, so it is never multiplied
                 notes.append(f"extra marks after the amount ('{tail[2:]}')")
-                if re.search(r"[xX×]\s*\d", raw) or re.fullmatch(r"00[7xX]\d", tail):
-                    mult = int(tail[-1]) if tail[-1].isdigit() else 1
-                    if mult > 1:
-                        add(value * mult, 0.35, f"written as {value}.00 x{mult}")
             if len(head) >= 2 and head[-1] == "1" and tail[:2] == "00":
                 pass  # e.g. "41.00": fine as is
     else:
@@ -141,6 +138,12 @@ def parse_amount(raw: str) -> AmountReading:
             add(int(d[:-1]), 0.3, "last zero may be part of a squiggled .00")
         else:
             add(int(d), 0.6, "whole number written without .00")
+
+    # a squiggle read as "w"/"n" may be one 0, not two ("30n0" = 30.00)
+    if any(ch in _DOUBLE_ZERO for ch in raw):
+        single = "".join("0" if ch in _DOUBLE_ZERO else ch for ch in raw)
+        for c in parse_amount(single).candidates:
+            add(c.value, 0.7 * c.prior, "squiggle read as one 0")
 
     # one-digit swaps of easily confused digits, as low-prior alternatives
     for c in list(cands.values()):
