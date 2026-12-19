@@ -8,6 +8,7 @@
 // The OCR models and the runtime (vendor/, models/) only work as a matching set, so
 // they are cached together under one version. Change VERSION whenever any file in
 // web/models or web/vendor changes: returning phones then fetch the whole new set.
+// (Updating drops the old set, so a phone needs to be online once to fetch the new one.)
 const VERSION = "2026-12-19";
 const PREFIX = "account-scanner-";          // other sites on this domain share Cache Storage: only touch ours
 const CACHE = PREFIX + VERSION;
@@ -55,7 +56,8 @@ self.addEventListener("fetch", (e) => {
       // models and runtime: cache first, as one versioned set (see VERSION)
       const hit = await caches.match(req, { cacheName: CACHE }).catch(() => null);
       if (hit) return isolate(hit);
-      const res = await fetch(req);
+      // ask the server (not the browser's own cache) so a new VERSION gets the new files
+      const res = await fetch(req, { cache: "no-cache" });
       keep(e, req, res.clone());
       return isolate(res);
     }

@@ -49,15 +49,29 @@ async function idb(stores, mode, fn) {
     const req = fn(tx);
     tx.oncomplete = () => ok(req?.result);
     // a failed request aborts the transaction; an abort can also come on its own (disk full)
-    tx.onabort = () => fail(tx.error || new Error("The phone's storage refused the change (it may be full)."));
+    tx.onabort = () => fail(tx.error || (req?.readyState === "done" && !req.error ? new Error("This page was deleted.") : new Error("The phone's storage refused the change (it may be full).")));
   });
 }
-const putScan = (s) => idb("scans", "readwrite", (tx) => tx.objectStore("scans").put(s));
+// Update a saved page, but never bring back one that was deleted meanwhile.
+const updateScan = (s) => idb("scans", "readwrite", (tx) => {
+  const st = tx.objectStore("scans");
+  const req = st.get(s.id);
+  req.onsuccess = () => { if (req.result) st.put(s); else tx.abort(); };
+  return req;
+}).then((found) => { if (!found) throw new Error("This page was deleted."); });
 const getScan = (id) => idb("scans", "readonly", (tx) => tx.objectStore("scans").get(id));
 const allScans = () => idb("scans", "readonly", (tx) => tx.objectStore("scans").getAll());
 const getPage = (id) => idb("pages", "readonly", (tx) => tx.objectStore("pages").get(id));
 // a new page: its photo and its results are stored together, or not at all
 const addScan = (s, blob) => idb(["scans", "pages"], "readwrite", (tx) => { tx.objectStore("pages").put(blob, s.id); return tx.objectStore("scans").put(s); });
+// Every write to the phone's storage waits for the one before it, so a failed change is
+// undone before the next one is stored: what is on screen is always what is stored.
+let writes = Promise.resolve();
+function serial(task) {
+  const run = writes.then(task);
+  writes = run.catch(() => {});
+  return run;
+}
 const deleteScan = (id) => idb(["scans", "pages"], "readwrite", (tx) => { tx.objectStore("pages").delete(id); return tx.objectStore("scans").delete(id); });
 
 const priceBook = () => PriceBook.fromJSON(store.get("pricebook", {}));
@@ -65,16 +79,22 @@ const priceBook = () => PriceBook.fromJSON(store.get("pricebook", {}));
 // ---- screens. The Android back button goes back one screen; screens that only
 // make sense once (reading, saved) replace their entry instead of adding one.
 const current = () => document.querySelector(".screen.active")?.dataset.screen;
+// navGen changes on every screen change: a slow step that finishes after the user has
+// moved on (Back, another page) sees that and does not pull them back.
+let navGen = 0;
 function show(name, how = "push", extra = {}) {
+  navGen++;
   document.querySelectorAll(".screen").forEach((s) => s.classList.toggle("active", s.dataset.screen === name));
+  const depth = history.state?.depth || 0;
   const state = { screen: name, ...extra };
-  if (how === "push") history.pushState(state, "");
-  else if (how === "replace") history.replaceState(state, "");
+  if (how === "push") history.pushState({ ...state, depth: depth + 1 }, "");
+  else if (how === "replace") history.replaceState({ ...state, depth }, "");
   window.scrollTo(0, 0);
   if (name !== "results") releasePage();
   if (name === "start") loadDays();
 }
 window.addEventListener("popstate", (e) => {
+  navGen++;
   closeSheet();
   const st = e.state || {};
   const name = st.screen || "start";
@@ -82,15 +102,22 @@ window.addEventListener("popstate", (e) => {
   if (name === "day" && st.day) { openDay(st.day, "none"); return; }
   if (name === "reading" && busy) { show("reading", "none"); return; }
   if (name === "review" && pending) { show("review", "none"); return; }
+  if (name === "saved" && savedDay) { show("saved", "none"); return; }
   show(["start", "intro", "error"].includes(name) ? name : "start", "none");
 });
-document.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => show(b.dataset.go)));
+// "Back" and "Scan another day" go home by unwinding history, so the phone's Back
+// button never walks through the same screens again.
+function goHome() {
+  const depth = history.state?.depth || 0;
+  if (depth > 0) history.go(-depth); else show("start", "replace");
+}
+document.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => (b.dataset.go === "start" ? goHome() : show(b.dataset.go))));
 
 function toast(msg, ms = 1800) {
   const t = $("#toast"); t.textContent = msg; t.hidden = false;
   clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), ms);
 }
-function fail(err) { console.error(err); $("#errorText").textContent = err.message || String(err); show("error", "replace"); }
+function fail(err) { console.error(err); closeSheet(); $("#errorText").textContent = err.message || String(err); show("error", "replace"); }
 
 // ---- images: decode, draw, export (with fallbacks for older phones)
 const offscreenOK = (() => {
@@ -153,8 +180,11 @@ function timeAgo(iso) {
 
 // A day: one page opens straight away; more than one shows the list of pages.
 async function openDay(day, how = "push") {
-  const scans = await dayScans(day).catch(() => []);
-  if (!scans.length) { show("start", how === "none" ? "none" : "replace"); return; }
+  const gen = ++navGen;
+  let scans;
+  try { scans = await dayScans(day); } catch (e) { if (gen === navGen) toast("Could not open this day: " + e.message, 4000); return; }
+  if (gen !== navGen) return;
+  if (!scans.length) { toast("Nothing is saved for this day any more."); if (how === "none") show("start", "none"); return; }
   if (scans.length === 1 && how === "push") { openScan(scans[0].id); return; }
   const sum = summarise(scans);
   $("#dayTitle").textContent = fmtDate(day);
@@ -185,7 +215,8 @@ let pending = null, pendingQuality = null, pendingPage = null, pendingFailed = f
 async function reviewPhoto(file) {
   if (busy) { toast("Still reading the last page. Please wait.", 3000); return; }
   pending = file; pendingQuality = null; pendingPage = null; pendingFailed = false;
-  show("review", current() === "review" ? "replace" : "push");
+  // the intro (first run) is replaced too: Back from here goes to the start
+  show("review", ["review", "intro"].includes(current()) ? "replace" : "push");
   $("#checks").innerHTML = "<li class='muted'>Checking…</li>";
   warmUp().catch(() => {});                   // start loading the reader in the background
   try {
@@ -198,12 +229,12 @@ async function reviewPhoto(file) {
     page.getContext("2d").drawImage(bmp, 0, 0, page.width, page.height);
     bmp.close?.();
     if (pending !== file) return;             // another photo was chosen meanwhile
-    pendingPage = page;
     const canvas = $("#preview");
     const scale = Math.min(1, 900 / Math.max(page.width, page.height));
     canvas.width = Math.round(page.width * scale); canvas.height = Math.round(page.height * scale);
     canvas.getContext("2d").drawImage(page, 0, 0, canvas.width, canvas.height);
-    const q = (pendingQuality = { ...quality(page), W, H });
+    const q = { ...quality(page), W, H };
+    if (pending !== file) return;
     const items = [
       q.sharp >= 300 ? ["Sharp", ""] : ["Looks blurry. Hold still or wipe the lens.", "bad"],
       q.mean >= 70 ? ["Bright enough", ""] : ["Too dark. Move to better light.", "bad"],
@@ -215,8 +246,10 @@ async function reviewPhoto(file) {
     $("#retakeBtn").className = bad ? "btn primary" : "btn outline";
     $("#usePhotoBtn").className = bad ? "btn outline" : "btn primary";
     $("#usePhotoBtn").textContent = bad ? "Use anyway →" : "Use photo →";
+    pendingQuality = q; pendingPage = page;   // only now is the photo ready to read
   } catch (e) {
-    if (pending === file) pendingFailed = true;
+    if (pending !== file) return;
+    pendingFailed = true;
     $("#checks").innerHTML = "<li class='bad'>This photo could not be opened. Take it again, or choose another.</li>";
   }
 }
@@ -278,13 +311,14 @@ async function readPhoto(file, q, page) {
   releasePage();
   show("reading", "replace");                 // Back from here goes to the start, not to this photo again
   shown = 0; bump(0.02);
-  const src = $("#preview"), dst = $("#readingThumb");
-  dst.width = src.width; dst.height = src.height; dst.getContext("2d").drawImage(src, 0, 0);
-  const firstTime = !store.get("readerCached");
-  $("#readingNote").textContent = firstTime
-    ? "First time only: downloading the reader (about 25 MB). After this it works offline."
-    : "Keep this screen open. It takes about 15–60 seconds, depending on the phone.";
   try {
+    const src = $("#preview"), dst = $("#readingThumb");
+    dst.width = src.width; dst.height = src.height;
+    try { dst.getContext("2d").drawImage(src, 0, 0); } catch {}
+    const firstTime = !store.get("readerCached");
+    $("#readingNote").textContent = firstTime
+      ? "First time only: downloading the reader (about 25 MB). After this it works offline."
+      : "Keep this screen open. It takes about 15–60 seconds, depending on the phone.";
     setStage("loading");
     const ocr = await warmUp((stage, p) => { if (stage === "loading") bump(0.02 + p * 0.18); });
     store.set("readerCached", true);
@@ -304,14 +338,17 @@ async function readPhoto(file, q, page) {
     const s = { id, created: new Date().toISOString(), confirmed: false, result };
     await addScan(s, blob);
     store.set("openScan", id);
-    if (pending === file) { pending = null; pendingPage = null; }
     bump(1);
     busy = false;
     if (current() === "reading") await openResults(s, "replace");
     else { toast("The page has been read. Find it under “Not saved yet”.", 4000); if (current() === "start") loadDays(); }
   } catch (e) {
+    const msg = "Could not read the photo: " + (e.message || e);
+    if (current() === "reading") fail(new Error(msg));
+    else toast(msg, 5000);                    // the user has moved on: don't take over their screen
+  } finally {
     busy = false;
-    fail(new Error("Could not read the photo: " + (e.message || e)));
+    if (pending === file) { pending = null; pendingPage = null; pendingQuality = null; }
   }
 }
 
@@ -330,13 +367,15 @@ let scan = null, tab = "check", pageBitmap = null, pageReady = false;
 const cropCache = new Map();
 
 function releasePage() {
-  cropCache.forEach((u) => URL.revokeObjectURL(u)); cropCache.clear();
+  cropCache.forEach((p) => p.then((u) => u && URL.revokeObjectURL(u))); cropCache.clear();
   pageBitmap?.close?.(); pageBitmap = null; pageReady = false;
 }
 
 async function openScan(id, how = "push") {
+  const gen = ++navGen;
   let s = null;
-  try { s = await getScan(id); } catch (e) { toast("Could not open that page: " + e.message, 4000); return; }
+  try { s = await getScan(id); } catch (e) { if (gen === navGen) toast("Could not open that page: " + e.message, 4000); return; }
+  if (gen !== navGen) return;
   if (s) await openResults(s, how);
   else { toast("That page is no longer on this phone."); if (how === "none") show("start", "none"); }
 }
@@ -382,7 +421,7 @@ function render() {
 // Crops of each line, cut from the saved page photo on the phone.
 function cropUrl(e) {
   if (!e.bbox || !pageBitmap) return Promise.resolve("");
-  if (cropCache.has(e.id)) return Promise.resolve(cropCache.get(e.id));
+  if (cropCache.has(e.id)) return cropCache.get(e.id);   // done, or still being cut
   let [x0, y0, x1, y1] = e.bbox;
   const same = entries().filter((x) => x.bbox && x.column === e.column).map((x) => x.bbox);
   if (same.length) {   // widen to the whole column so name, qty and amount are all in view
@@ -397,10 +436,9 @@ function cropUrl(e) {
   const c = canvasOf(Math.round((x1 - x0) * scale), Math.round((y1 - y0) * scale));
   c.getContext("2d").drawImage(pageBitmap, x0, y0, x1 - x0, y1 - y0, 0, 0, c.width, c.height);
   const forBitmap = pageBitmap;
-  return toJpeg(c, 0.85).then((b) => {
-    if (forBitmap !== pageBitmap) return "";  // the page was closed meanwhile
-    const u = URL.createObjectURL(b); cropCache.set(e.id, u); return u;
-  }).catch(() => "");
+  const p = toJpeg(c, 0.85).then((b) => (forBitmap === pageBitmap ? URL.createObjectURL(b) : "")).catch(() => "");
+  cropCache.set(e.id, p);
+  return p;
 }
 function fillCrops() {
   if (!pageBitmap) return;
@@ -470,15 +508,19 @@ document.addEventListener("click", async (ev) => {
 // Every change is written to the phone at once; if that fails, the change is undone
 // on screen too, so what you see is always what is stored.
 async function commit(change, undo) {
-  const before = scan.result.total;
-  change(); recount();
-  try { await putScan(scan); } catch (err) {
-    undo(); recount(); render();
+  const s = scan;
+  if (!s || s.deleting) return null;
+  const before = s.result.total;
+  change(); recount(); render();
+  try {
+    await serial(async () => {
+      try { await updateScan(s); } catch (err) { undo(); if (scan === s) { recount(); render(); } throw err; }
+    });
+  } catch (err) {
     toast("Not saved: " + err.message, 4000);
     return null;
   }
-  render();
-  return scan.result.total - before;
+  return s.result.total - before;
 }
 async function saveEntry(e, change, next) {
   const old = { ...e };
@@ -549,30 +591,33 @@ $("#cashInput").addEventListener("input", updateCash);
 
 // ---- Delete a page (a bad photo, or one scanned twice)
 $("#deleteBtn").addEventListener("click", async () => {
-  if (!scan || !confirm("Delete this page and its photo from this phone?")) return;
-  try { await deleteScan(scan.id); } catch (e) { toast("Could not delete: " + e.message, 4000); return; }
-  if (store.get("openScan") === scan.id) store.del("openScan");
-  scan = null;
+  const s = scan;
+  if (!s || s.deleting || !confirm("Delete this page and its photo from this phone?")) return;
+  s.deleting = true;                          // no more edits to this page
+  const gen = navGen;
+  try { await serial(() => deleteScan(s.id)); } catch (e) { s.deleting = false; toast("Could not delete: " + e.message, 4000); return; }
+  if (store.get("openScan") === s.id) store.del("openScan");
+  if (scan === s) scan = null;
   toast("Page deleted");
-  show("start", "replace");
+  if (gen === navGen) goHome();
 });
 
 // ---- Save
 let saving = false;
 $("#saveBtn").addEventListener("click", async () => {
-  if (saving) return;
+  if (saving || !scan || scan.deleting) return;
   const n = toCheck().length;
   if (n && !confirm(`${n} line${n > 1 ? "s" : ""} not checked yet. Save anyway?`)) { tab = "check"; render(); return; }
   saving = true; $("#saveBtn").disabled = true;
-  const s = scan;
+  const s = scan, gen = navGen;
   // a page teaches the price book once, and only after it is safely stored
   const learn = !(s.learned ?? s.confirmed);
   const was = { confirmed: s.confirmed, confirmed_at: s.confirmed_at, learned: s.learned };
   s.confirmed = true; s.confirmed_at = new Date().toISOString(); s.learned = true;
   try {
-    await putScan(s);
+    // undone inside the queue, so a change made meanwhile is stored without these flags
+    await serial(async () => { try { await updateScan(s); } catch (err) { Object.assign(s, was); throw err; } });
   } catch (err) {
-    Object.assign(s, was);
     toast("Not saved: " + err.message, 4000);
     saving = false; $("#saveBtn").disabled = false;
     return;
@@ -589,17 +634,22 @@ $("#saveBtn").addEventListener("click", async () => {
 
   // the day's figures: every saved page with this date, so screen, copy and CSV agree
   const day = s.result.date.value;
-  const scans = await dayScans(day).catch(() => [s]);
+  let scans = null;
+  try { scans = await dayScans(day); } catch {}
+  const pageOnly = !scans;                    // the other pages could not be loaded: say so
+  if (pageOnly) scans = [s];
   const sum = summarise(scans);
   const r = s.result;
   $("#savedTitle").textContent = "Saved: " + fmtDate(day);
   $("#savedTotal").textContent = cedis(sum.total);
   const corrected = r.entries.filter((e) => e.status === "corrected").length, excl = r.entries.filter((e) => e.status === "excluded").length;
-  $("#savedNote").textContent = (scans.length > 1 ? `Day total of ${scans.length} pages (this page ${cedis(r.total)}). ` : "")
+  $("#savedNote").textContent = (pageOnly ? "This page only: the day's other pages could not be loaded, so this is not the day total. " : "")
+    + (scans.length > 1 ? `Day total of ${scans.length} pages (this page ${cedis(r.total)}). ` : "")
     + `${r.entries.length} lines · ${corrected} corrected · ${excl} not a sale${n ? ` · ${n} unchecked` : ""}`;
-  setCsvLink($("#csvLink"), day, scans);
-  savedDay = { day, total: sum.total, pages: scans.length };
-  show("saved", "replace");
+  setCsvLink($("#csvLink"), day, scans, pageOnly);
+  savedDay = { day, total: sum.total, pages: scans.length, pageOnly };
+  if (gen === navGen && scan === s) show("saved", "replace");
+  else toast("Saved");
 });
 let savedDay = null;
 
@@ -609,15 +659,17 @@ const summarise = (scans) => ({
   unchecked: scans.reduce((a, s) => a + s.result.stats.to_check, 0),
 });
 
-function setCsvLink(link, day, scans) {
+function setCsvLink(link, day, scans, pageOnly = false) {
   if (link.href.startsWith("blob:")) URL.revokeObjectURL(link.href);
   link.href = URL.createObjectURL(new Blob(["\ufeff" + dayCSV(day, scans)], { type: "text/csv;charset=utf-8" }));
-  link.download = `account-scanner-${day}.csv`;
+  link.download = `account-scanner-${day}${pageOnly ? "-this-page-only" : ""}.csv`;
 }
 
 $("#copyTotalBtn").addEventListener("click", async () => {
   if (!savedDay) return;
-  const text = `${fmtDate(savedDay.day)} total: ${cedis(savedDay.total)}${savedDay.pages > 1 ? ` (${savedDay.pages} pages)` : ""}`;
+  const text = savedDay.pageOnly
+    ? `${fmtDate(savedDay.day)}, one page (not the day total): ${cedis(savedDay.total)}`
+    : `${fmtDate(savedDay.day)} total: ${cedis(savedDay.total)}${savedDay.pages > 1 ? ` (${savedDay.pages} pages)` : ""}`;
   try { await navigator.clipboard.writeText(text); toast("Copied"); } catch { prompt("Copy this:", text); }
 });
 

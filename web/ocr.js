@@ -8,6 +8,9 @@
 const DET = { thresh: 0.2, boxThresh: 0.3, unclipRatio: 1.6, maxCandidates: 1000, minSize: 3 };
 const REC = { height: 48, width: 320, batch: 6 };
 const MAX_SIDE = 2000;
+// Unpacked sizes of the models, for the progress bar: GitHub Pages sends them compressed,
+// so the size it reports is not the number of bytes the page receives.
+const MODEL_BYTES = { det: 9929594, rec: 12152378 };
 const TEXT_SCORE = 0.5;
 
 // Python's round(): halves go to the even number (62.5 -> 62).
@@ -34,8 +37,16 @@ async function pickBackend(preferGPU) {
 
 export async function createOCR({ base = "./", onProgress = () => {}, preferGPU = true, tune = {} } = {}) {
   const root = new URL(base, location.href);
-  const backend = await pickBackend(preferGPU);
-  if (!globalThis.ort) await loadScript(new URL(`vendor/ort/ort.${backend === "webgpu" ? "webgpu" : "wasm"}.min.js`, root).href);
+  let backend = await pickBackend(preferGPU);
+  if (!globalThis.ort) {
+    try {
+      await loadScript(new URL(`vendor/ort/ort.${backend === "webgpu" ? "webgpu" : "wasm"}.min.js`, root).href);
+    } catch (e) {
+      if (backend !== "webgpu") throw e;
+      backend = "wasm";                       // e.g. offline with only the CPU reader saved
+      await loadScript(new URL("vendor/ort/ort.wasm.min.js", root).href);
+    }
+  }
   const ort = globalThis.ort;
   ort.env.wasm.wasmPaths = new URL("vendor/ort/", root).href;
   ort.env.wasm.numThreads = globalThis.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
@@ -45,8 +56,8 @@ export async function createOCR({ base = "./", onProgress = () => {}, preferGPU 
   const got = { det: 0, rec: 0 };
   const report = () => onProgress("loading", 0.33 * got.det + 0.64 * got.rec);
   const [detBuf, recBuf, keys] = await Promise.all([
-    fetchWithProgress(new URL("models/det.onnx", root), (p) => { got.det = p; report(); }),
-    fetchWithProgress(new URL("models/rec.onnx", root), (p) => { got.rec = p; report(); }),
+    fetchWithProgress(new URL("models/det.onnx", root), (p) => { got.det = p; report(); }, MODEL_BYTES.det),
+    fetchWithProgress(new URL("models/rec.onnx", root), (p) => { got.rec = p; report(); }, MODEL_BYTES.rec),
     fetch(new URL("models/rec_keys.json", root)).then((r) => { if (!r.ok) throw new Error("Could not download the reader's alphabet"); return r.json(); }),
   ]);
   // Finding text runs best on the CPU; reading lines runs best on the GPU when there is one.
@@ -142,12 +153,12 @@ export async function createOCR({ base = "./", onProgress = () => {}, preferGPU 
   return { read, get backend() { return useGPU ? "webgpu" : "wasm"; } };
 }
 
-async function fetchWithProgress(url, onProgress) {
+async function fetchWithProgress(url, onProgress, expected = 0) {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`Could not download ${url.pathname} (${res.status})`);
   // Content-Length is only an estimate (it can describe compressed bytes), so collect
   // the chunks and join them at the end instead of trusting it for the buffer size
-  const total = +res.headers.get("content-length") || 0;
+  const total = expected || +res.headers.get("content-length") || 0;
   if (!res.body || !total) { const b = new Uint8Array(await res.arrayBuffer()); onProgress(1); return b; }
   const reader = res.body.getReader();
   const parts = [];
