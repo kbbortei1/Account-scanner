@@ -32,3 +32,14 @@ test("day csv adds every page and skips excluded lines", () => {
   assert.match(csv, /TOTAL,,17\.00/);
   assert.match(csv, /,'=cmd,/);
 });
+
+test("automatic readings stay estimates until the owner confirms them", () => {
+  const e = { status: "ok", amount: 4, reasons: [] };
+  const csv = () => dayCSV("2026-12-19", [{ result: { entries: [e] } }]);
+  assert.match(csv(), /auto-read/);
+  assert.match(csv(), /TOTAL,,4[.]00,estimate/);
+  e.verified = true;
+  assert.match(csv(), /TOTAL,,4[.]00,verified/);
+  e.status = "check";
+  assert.match(csv(), /TOTAL,,4[.]00,estimate/);
+});

@@ -15,16 +15,19 @@ export function csvCell(v) {
   if (/^[\s\u0000-\u001f]*[=+\-@]/.test(s)) s = "'" + s;
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
+export const verified = e => ["corrected", "added"].includes(e.status) || (e.status === "ok" && e.verified === true);
+export const unreviewed = s => s.result.entries.filter(e => e.status !== "excluded" && !verified(e)).length;
+
 export function dayCSV(day, scans) {
   const rows = [["date", "page", "column", "row", "item", "qty", "amount", "status", "ocr_reading", "flag_reason"]];
   let total = 0;
   scans.forEach((s, i) => {
     for (const e of s.result.entries) {
       if (e.status !== "excluded" && e.amount != null) total += e.amount;
-      rows.push([day, i + 1, e.column, e.row, e.item, e.qty ?? "", e.amount == null ? "" : `${e.amount}.00`, e.status, e.raw_amount ?? "", e.reasons.join("; ")]);
+      rows.push([day, i + 1, e.column, e.row, e.item, e.qty ?? "", e.amount == null ? "" : `${e.amount}.00`, e.status === "ok" && !verified(e) ? "auto-read" : e.status, e.raw_amount ?? "", e.reasons.join("; ")]);
     }
   });
-  rows.push([day, "", "", "", "TOTAL", "", `${total}.00`, "", "", ""]);
+  rows.push([day, "", "", "", "TOTAL", "", `${total}.00`, scans.some(unreviewed) ? "estimate" : "verified", "", ""]);
   return rows.map((r) => r.map(csvCell).join(",")).join("\r\n") + "\r\n";
 }
 

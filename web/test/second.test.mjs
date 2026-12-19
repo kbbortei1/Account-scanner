@@ -68,3 +68,48 @@ test("unsure or implausible second readings are ignored", () => {
     assert.deepEqual(readTwice(raw, second), readTwice(raw, null), `${raw} ${second}`);
   }
 });
+
+test("missing dots keep the cedi amount, including genuine two-digit prices", () => {
+  for (const [raw, amount] of [["400", 4], ["4.00", 4], ["700", 7], ["4800", 48], ["14.00", 14]]) {
+    const [value, , status] = readTwice(raw, null);
+    assert.equal(value, amount);
+    assert.equal(status, "ok", raw);
+  }
+});
+
+test("possible leading quantity gets a choice without replacing 14", () => {
+  const [value, options, status] = readTwice("1400", ["14.00", 0.99]);
+  assert.equal(value, 14);
+  assert.equal(status, "check");
+  assert.ok(options.some(a => a.amount === 4));
+});
+
+test("unclear product names need review even with clear money", () => {
+  const [value, , status] = choose({ item: "Biga?", qty: 1, amountRaw: "4.00", ocrScore: 0.99 }, null);
+  assert.equal(value, 4);
+  assert.equal(status, "check");
+});
+
+test("check zeros on a single item without silently reducing the price", () => {
+  for (const [raw, first, alternative] of [["50", 50, 5], ["5000", 50, 5], ["50.00", 50, 5],
+      ["5000.00", 5000, 50], ["5,000", 5, 5000]]) {
+    const [value, options, status] = readTwice(raw, null);
+    assert.equal(value, first, raw);
+    assert.equal(status, "check", raw);
+    assert.ok(options.some(a => a.amount === alternative), raw);
+  }
+});
+
+test("bulk totals use the unit price", () => {
+  const [value, , status] = choose({ item: "Soap", qty: 5, amountRaw: "100.00", ocrScore: 0.99 }, null);
+  assert.equal(value, 100);
+  assert.equal(status, "ok");
+});
+
+test("wider crop disagreement cannot silently change an amount", () => {
+  const [value, options, status] = choose({ item: "Soap", qty: 1, amountRaw: "7.00",
+    amountToken: { alt: "1.00", score: 0.96, quad: [[0,0],[80,0],[80,40],[0,40]] }, ocrScore: 0.96 }, null);
+  assert.equal(value, 7);
+  assert.equal(status, "check");
+  assert.ok(options.some(a => a.amount === 1));
+});

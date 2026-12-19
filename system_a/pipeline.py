@@ -13,7 +13,7 @@ from . import imaging
 from .amount_reader import get_reader
 from .amounts import AmountCandidate, parse_amount
 from .dates import find_date
-from .layout import Line, build_layout
+from .layout import Line, build_layout, parse_fragment
 from .ocr import Token, read_tokens
 from .pricebook import PriceBook
 
@@ -95,6 +95,16 @@ def _second_value(second) -> tuple[int | None, float]:
     return (r.best.value if r.best else None), conf
 
 
+def _read_again(line: Line) -> int | None:
+    """The line's amount as the second reading of its text gives it (read twice), or None."""
+    t = line.amount_token
+    if t is None or t.alt is None:
+        return None
+    f = parse_fragment(Token(t.alt, t.score, t.quad))
+    r = parse_amount(f.amount_raw) if f.amount_raw else None
+    return r.best.value if r is not None and r.best is not None else None
+
+
 def _choose(line: Line, book: PriceBook | None, second=None, own: tuple[str, float] | None = None,
             saved: PriceBook | None = None) -> tuple[int | None, list[dict], str, list[str], float]:
     """Pick the amount of one line. second = (text, confidence) from the amount reader, or None.
@@ -169,6 +179,13 @@ def _choose(line: Line, book: PriceBook | None, second=None, own: tuple[str, flo
             # 34.00: the normal one is shown first; the line is to check either way)
             scored.remove(known)
             scored.insert(0, (scored[0][0] * 1.01 + 1e-6, known[1]))
+    # read twice: a reading that changes with a crop a few pixels larger is not sure
+    again = _read_again(line)
+    if again is not None and again != first_value:
+        if again not in {c.value for _, c in scored}:
+            scored.append((0.0, AmountCandidate(again, 0.0, "read again")))
+    else:
+        again = None
     if expected is not None and expected not in {c.value for _, c in scored}:
         # ...but never replaces what is written: it is only offered as a choice
         scored.append((0.0, AmountCandidate(expected, 0.0, "usual price for this item")))
@@ -210,6 +227,9 @@ def _choose(line: Line, book: PriceBook | None, second=None, own: tuple[str, flo
     if sval is not None and sval != first_value:
         status = "check"
         reasons.append(f"two readings differ: {first_value}.00 or {sval}.00")
+    if again is not None:
+        status = "check"
+        reasons.append(f"reads {again}.00 when read again")
     if best.value != written.value and written.value / qty > MAX_UNIT_PRICE:
         # an unusual written price gave way to a normal one (the usual price, or the amount
         # reader's): never silently: "7100" may really be 71.00
@@ -233,10 +253,44 @@ def _choose(line: Line, book: PriceBook | None, second=None, own: tuple[str, flo
         other = next(c for c in ordered if c.value == sval)
         ordered.remove(other)
         ordered.insert(min(len(ordered), 2 if expected is not None and expected != best.value else 1), other)
+    if again is not None and again not in {c.value for c in ordered[:4]}:
+        w = next(c for c in ordered if c.value == again)
+        ordered.remove(w)
+        ordered.insert(1, w)             # the second reading is always one of the choices
     if written.value not in {c.value for c in ordered[:4]}:
         w = next(c for c in ordered if c.value == written.value)
         ordered.remove(w)
         ordered.insert(1, w)             # what is written is always one of the choices
+    if not line.dash_before_amount and qty == 1 and re.fullmatch(r"1[1-9]00", reading.cleaned):
+        small = int(reading.cleaned[1])
+        status = "check"
+        reasons.append("check whether the first 1 belongs to the price")
+        if not any(c.value == small for c in ordered):
+            ordered.insert(1, AmountCandidate(small, 0.0, "extra leading 1"))
+    if "?" in line.item:
+        status = "check"
+        reasons.append("unclear item name: check for a crossed-out sale")
+    unit = best.value / qty
+    grouped = re.fullmatch(r"([0-9]{1,3}),([0-9]{3})", line.amount_raw.strip())
+    high = unit > MAX_UNIT_PRICE or (qty == 1 and unit >= 50 and expected != best.value)
+    if high or unit < MIN_UNIT_PRICE or grouped or (qty == 1 and re.fullmatch(r"[1-9]0", reading.cleaned) and not line.dash_before_amount):
+        status = "check"
+        reasons.append("check the comma and zeros" if grouped else
+                       "high price per item: check the zeros and quantity" if high else "check the quantity and zeros")
+        suggestions = []
+        if grouped:
+            suggestions.append((int(grouped[1] + grouped[2]), "thousands separator"))
+        for divisor in (100, 10):
+            v, remainder = divmod(best.value, divisor)
+            if not remainder and MIN_UNIT_PRICE <= v / qty <= MAX_UNIT_PRICE:
+                suggestions.append((v, "possible extra zeros"))
+        pos = 2 if expected is not None and expected != best.value else 1
+        for value, reason in suggestions:
+            if any(c.value == value for c in ordered[:pos]):
+                continue
+            ordered = [c for c in ordered if c.value != value]
+            ordered.insert(pos, AmountCandidate(value, 0.0, reason))
+            pos += 1
     alts = [{"amount": c.value, "reason": c.reason} for c in ordered[:4]]
     return best.value, alts, status, reasons, round(confidence, 2)
 
@@ -272,7 +326,9 @@ def analyse(tokens: list[Token], width: int, height: int, *, taken_at: datetime 
             # ...and whose quantity is sure (not a big one, not a bare "10" taken as 1). (A line
             # the amount reader reads differently still teaches: on the owner's page, "Kalyppo
             # 5.00" read 6.00 by it was right, and caught "Kalyppo (2) 6.00".)
-            if r.clean_format and l.ocr_score >= 0.9 and r.best and not l.qty_guess and (l.qty or 1) < 10:
+            if (r.clean_format and l.ocr_score >= 0.9 and r.best and not l.qty_guess and (l.qty or 1) < 10
+                    and r.best.value / (l.qty or 1) < 50 and "?" not in l.item
+                    and _read_again(l) in (None, r.best.value)):
                 taught[id(l)] = page_book.add(l.item, r.best.value / (l.qty or 1))
 
     entries: list[Entry] = []

@@ -14,6 +14,7 @@ class Token:
     text: str
     score: float
     quad: list[list[float]]  # 4 corner points (x, y), clockwise from top-left
+    alt: str | None = field(default=None, compare=False)   # the text read a second time (a slightly larger crop)
 
     @property
     def x0(self) -> float: return min(p[0] for p in self.quad)
@@ -45,11 +46,14 @@ class Token:
         return math.atan2(((b[1] - a[1]) + (c[1] - d[1])) / 2, ((b[0] - a[0]) + (c[0] - d[0])) / 2)
 
     def to_dict(self) -> dict:
-        return {"text": self.text, "score": round(self.score, 3), "quad": [[round(x, 1), round(y, 1)] for x, y in self.quad]}
+        d = {"text": self.text, "score": round(self.score, 3), "quad": [[round(x, 1), round(y, 1)] for x, y in self.quad]}
+        if self.alt is not None:
+            d["alt"] = self.alt
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "Token":
-        return cls(d["text"], d["score"], d["quad"])
+        return cls(d["text"], d["score"], d["quad"], d.get("alt"))
 
 
 @lru_cache(maxsize=1)

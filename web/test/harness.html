@@ -10,7 +10,7 @@ const log = (m) => (document.getElementById("out").textContent += "\n" + m);
 try {
   const t0 = performance.now();
   const ocr = await createOCR({ base: "../", preferGPU: q.get("gpu") === "1",
-    tune: { detGPU: q.get("detgpu") === "1", bucket: q.has("bucket") ? +q.get("bucket") : undefined, batch: q.has("batch") ? +q.get("batch") : undefined } });
+    tune: { detGPU: q.get("detgpu") === "1", bucket: q.has("bucket") ? +q.get("bucket") : undefined, twice: q.get("twice") === "1", batch: q.has("batch") ? +q.get("batch") : undefined } });
   const t1 = performance.now();
   const blob = await (await fetch(q.get("img"))).blob();
   const bmp = await createImageBitmap(blob);

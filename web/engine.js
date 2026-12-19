@@ -167,10 +167,11 @@ export function similar(a, b) {
 
 /** One line-fragment of text found on the page. quad: 4 corners (x, y), clockwise from top-left. */
 export class Token {
-  constructor(text, score, quad) {
+  constructor(text, score, quad, alt = null) {
     this.text = text;
     this.score = score;
     this.quad = quad;
+    this.alt = alt;      // the text read a second time (a slightly larger crop), or null
   }
   get x0() { return Math.min(...this.quad.map((p) => p[0])); }
   get x1() { return Math.max(...this.quad.map((p) => p[0])); }
@@ -185,8 +186,8 @@ export class Token {
     const [a, b, c, d] = this.quad;
     return Math.atan2(((b[1] - a[1]) + (c[1] - d[1])) / 2, ((b[0] - a[0]) + (c[0] - d[0])) / 2);
   }
-  toJSON() { return { text: this.text, score: this.score, quad: this.quad }; }
-  static from(t) { return t instanceof Token ? t : new Token(t.text, t.score, t.quad); }
+  toJSON() { return this.alt == null ? { text: this.text, score: this.score, quad: this.quad } : { text: this.text, score: this.score, quad: this.quad, alt: this.alt }; }
+  static from(t) { return t instanceof Token ? t : new Token(t.text, t.score, t.quad, t.alt ?? null); }
 }
 
 // dataclass equality: same text, score and corners
@@ -1054,6 +1055,15 @@ function secondValue(second) {
   return [parseAmount(second[0]).best?.value ?? null, second[1]];
 }
 
+/** The line's amount as the second reading of its text gives it (read twice), or null. */
+function readAgain(line) {
+  const t = line.amountToken;
+  if (!t || t.alt == null) return null;
+  const f = parseFragmentRaw(new Token(t.alt, t.score, t.quad));
+  const r = f.amountRaw ? parseAmount(f.amountRaw) : null;
+  return r !== null && r.best ? r.best.value : null;
+}
+
 /** Pick the amount for one line: [amount, alternatives, status, reasons, confidence]. */
 export function choose(line, book, second = null, own = null, saved = null) {
   let [sval, sconf] = secondValue(second);
@@ -1129,6 +1139,11 @@ export function choose(line, book, second = null, own = null, saved = null) {
       scored.unshift([scored[0][0] * 1.01 + 1e-6, known[1]]);
     }
   }
+  // read twice: a reading that changes with a crop a few pixels larger is not sure
+  let again = readAgain(line);
+  if (again !== null && again !== firstValue) {
+    if (!scored.some(([, c]) => c.value === again)) scored.push([0.0, { value: again, prior: 0.0, reason: "read again" }]);
+  } else again = null;
   if (expected !== null && !scored.some(([, c]) => c.value === expected)) {
     // ...but never replaces what is written: it is only offered as a choice
     scored.push([0.0, { value: expected, prior: 0.0, reason: "usual price for this item" }]);
@@ -1176,6 +1191,10 @@ export function choose(line, book, second = null, own = null, saved = null) {
     status = "check";
     reasons.push(`two readings differ: ${firstValue}.00 or ${sval}.00`);
   }
+  if (again !== null) {
+    status = "check";
+    reasons.push(`reads ${again}.00 when read again`);
+  }
   if (best.value !== written.value && written.value / qty > MAX_UNIT_PRICE) {
     // an unusual written price gave way to a normal one (the usual price, or the amount
     // reader's): never silently: "7100" may really be 71.00
@@ -1201,9 +1220,47 @@ export function choose(line, book, second = null, own = null, saved = null) {
     const [other] = ordered.splice(i, 1);
     ordered.splice(Math.min(ordered.length, expected !== null && expected !== best.value ? 2 : 1), 0, other);
   }
+  if (again !== null && !ordered.slice(0, 4).some((c) => c.value === again)) {
+    const [w] = ordered.splice(ordered.findIndex((c) => c.value === again), 1);
+    ordered.splice(1, 0, w);             // the second reading is always one of the choices
+  }
   if (!ordered.slice(0, 4).some((c) => c.value === written.value)) {
     const [w] = ordered.splice(ordered.findIndex((c) => c.value === written.value), 1);
     ordered.splice(1, 0, w);             // what is written is always one of the choices
+  }
+  // A quantity mark can run into the price. Never change the leading choice.
+  if (!dashWhole && qty === 1 && /^1[1-9]00$/.test(reading.cleaned)) {
+    const small = Number(reading.cleaned[1]);
+    status = "check";
+    reasons.push("check whether the first 1 belongs to the price");
+    if (!ordered.some(c => c.value === small))
+      ordered.splice(1, 0, { value: small, reason: "extra leading 1" });
+  }
+  if (line.item?.includes("?")) {
+    status = "check";
+    reasons.push("unclear item name: check for a crossed-out sale");
+  }
+  // Never silently divide an expensive sale. Keep written and usual prices first.
+  const unit = best.value / qty;
+  const grouped = /^(\d{1,3}),(\d{3})$/.exec(line.amountRaw.trim());
+  const high = unit > MAX_UNIT_PRICE || (qty === 1 && unit >= 50 && expected !== best.value);
+  if (high || unit < MIN_UNIT_PRICE || grouped || (qty === 1 && /^[1-9]0$/.test(reading.cleaned) && !dashWhole)) {
+    status = "check";
+    reasons.push(grouped ? "check the comma and zeros" : high ? "high price per item: check the zeros and quantity" : "check the quantity and zeros");
+    const suggestions = [];
+    if (grouped) suggestions.push([Number(grouped[1] + grouped[2]), "thousands separator"]);
+    for (const divisor of [100, 10]) {
+      const v = best.value / divisor;
+      if (Number.isInteger(v) && v / qty >= MIN_UNIT_PRICE && v / qty <= MAX_UNIT_PRICE)
+        suggestions.push([v, "possible extra zeros"]);
+    }
+    let pos = expected !== null && expected !== best.value ? 2 : 1;
+    for (const [value, reason] of suggestions) {
+      const i = ordered.findIndex(c => c.value === value);
+      if (i >= 0 && i < pos) continue;
+      if (i >= 0) ordered.splice(i, 1);
+      ordered.splice(pos++, 0, { value, reason });
+    }
   }
   const alts = ordered.slice(0, 4).map((c) => ({ amount: c.value, reason: c.reason }));
   return [best.value, alts, status, reasons, pyRoundN(confidence, 2)];
@@ -1244,7 +1301,9 @@ export function analyse(tokens, width, height, { takenAt = null, book = null, se
       // ...and whose quantity is sure (not a big one, not a bare "10" taken as 1). (A line
       // the amount reader reads differently still teaches: on the owner's page, "Kalyppo
       // 5.00" read 6.00 by it was right, and caught "Kalyppo (2) 6.00".)
-      if (r.cleanFormat && l.ocrScore >= 0.9 && r.best && !l.qtyGuess && (l.qty || 1) < 10)
+      if (r.cleanFormat && l.ocrScore >= 0.9 && r.best && !l.qtyGuess && (l.qty || 1) < 10
+          && r.best.value / (l.qty || 1) < 50 && !l.item.includes("?")
+          && (readAgain(l) ?? r.best.value) === r.best.value)
         taught.set(l, pageBook.add(l.item, r.best.value / (l.qty || 1)));
     }
   }

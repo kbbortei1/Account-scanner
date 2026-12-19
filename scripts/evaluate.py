@@ -119,7 +119,9 @@ def main() -> None:
     print(f"lines in book: {len(truth)}   found: {len(matched)}   missed: {len(missed)}   extra: {len(extra)}")
     print(f"amount right: {len(right)}/{len(matched)}  ({100 * len(right) / max(1, len(matched)):.0f}%)")
     print(f"wrong but flagged: {len(caught)} (right answer offered as a chip in {len(in_alts)})")
-    print(f"SILENT ERRORS: {len(silent)}")
+    unchecked_extra = [p for p in extra if p.status == "ok"]
+    print(f"SILENT ERRORS: {len(silent)} wrong matched amounts")
+    print(f"Unmatched auto-accepted lines (inspect names): {len(unchecked_extra)}")
     print(f"flagged for checking: {sum(p.status == 'check' for p in preds)} of {len(preds)}")
     print(f"total: read {res.total:,}.00  vs  true {truth_total:,}.00  (diff {res.total - truth_total:+,})")
     if a.verbose or silent:

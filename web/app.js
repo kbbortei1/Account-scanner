@@ -4,7 +4,7 @@
 import { createOCR, cropAmount, pixelsOf } from "./ocr.js";
 import { analyse, readingSpots, PriceBook } from "./engine.js";
 import { mergeResults } from "./fusion.js";
-import { wholeAmount, dayCSV } from "./format.js";
+import { wholeAmount, dayCSV, verified, unreviewed } from "./format.js";
 
 const $ = (s) => document.querySelector(s);
 // Preferences are best-effort: a full or blocked localStorage must never stop a scan.
@@ -85,7 +85,7 @@ async function priceBook(except = null) {
   const when = (s) => s.created || "";   // when the page was read: re-saving does not reorder
   for (const s of scans.filter((x) => x.confirmed && x.id !== except).sort((x, y) => (when(x) < when(y) ? -1 : when(x) > when(y) ? 1 : 0))) {
     for (const e of s.result.entries) {
-      if (["ok", "corrected", "added"].includes(e.status) && e.amount && e.item && e.item !== "?") book.add(e.item, e.amount / (e.qty || 1));
+      if (verified(e) && e.amount && e.item && e.item !== "?") book.add(e.item, e.amount / (e.qty || 1));
     }
   }
   return book;
@@ -171,7 +171,7 @@ async function loadDays() {
     if (!s.confirmed) { drafts.push(s); continue; }
     const d = s.result.date.value;
     const r = (byDay[d] ||= { date: d, total: 0, pages: 0, unchecked: 0, ids: [] });
-    r.total += s.result.total; r.pages++; r.unchecked += s.result.stats.to_check; r.ids.push(s.id);
+    r.total += s.result.total; r.pages++; r.unchecked += unreviewed(s); r.ids.push(s.id);
   }
   // drafts: pages read but not saved yet, newest first, so none get lost
   drafts.sort((a, b) => (a.created < b.created ? 1 : -1));
@@ -182,7 +182,7 @@ async function loadDays() {
   const all = Object.values(byDay).sort((a, b) => (a.date < b.date ? 1 : -1));
   const days = showAllDays ? all : all.slice(0, 14);
   if (!all.length) { $("#days").innerHTML = EMPTY_DAYS; return; }
-  $("#days").innerHTML = days.map((d) => `<li><button data-act="openday" data-day="${esc(d.date)}"><span>${fmtDate(d.date)}${d.pages > 1 ? ` · ${d.pages} pages` : ""}<small>${d.unchecked ? `<b class="st-check">To check ${d.unchecked}</b>` : '<b class="st-ok">Checked</b>'}</small></span>
+  $("#days").innerHTML = days.map((d) => `<li><button data-act="openday" data-day="${esc(d.date)}"><span>${fmtDate(d.date)}${d.pages > 1 ? ` · ${d.pages} pages` : ""}<small>${d.unchecked ? `<b class="st-check">Unverified ${d.unchecked}</b>` : '<b class="st-ok">Checked</b>'}</small></span>
       <span>${cedis(d.total)}</span></button></li>`).join("")
     + (all.length > days.length ? `<li><button class="btn link" data-act="alldays">Show all ${all.length} days</button></li>` : "");
 }
@@ -204,9 +204,9 @@ async function openDay(day, how = "push") {
   if (scans.length === 1 && how === "push") { openScan(scans[0].id); return; }
   const sum = summarise(scans);
   $("#dayTitle").textContent = fmtDate(day);
-  $("#dayTotal").textContent = cedis(sum.total);
+  $("#dayTotal").textContent = (sum.unchecked ? "Estimate " : "") + cedis(sum.total);
   $("#dayNote").textContent = `${scans.length} page${scans.length > 1 ? "s" : ""}${sum.unchecked ? ` · ${sum.unchecked} not checked` : ""}`;
-  $("#dayPages").innerHTML = scans.map((s, i) => `<li><button data-act="openscan" data-id="${esc(s.id)}"><span>Page ${i + 1} · ${s.result.entries.length} lines<small>${s.result.stats.to_check ? `<b class="st-check">To check ${s.result.stats.to_check}</b>` : '<b class="st-ok">Checked</b>'}</small></span>
+  $("#dayPages").innerHTML = scans.map((s, i) => `<li><button data-act="openscan" data-id="${esc(s.id)}"><span>Page ${i + 1} · ${s.result.entries.length} lines<small>${unreviewed(s) ? `<b class="st-check">Unverified ${unreviewed(s)}</b>` : '<b class="st-ok">Checked</b>'}</small></span>
       <span>${cedis(s.result.total)}</span></button></li>`).join("");
   setCsvLink($("#dayCsvLink"), day, scans);
   show("day", how, { day });
@@ -380,7 +380,7 @@ $("#exportBtn").addEventListener("click", async () => {
       // lines the owner saved as right (checked by eye or corrected by hand), where the
       // amount was actually seen: a guessed spot for a missing amount may show empty paper
       const lines = s.result.entries.filter((e) => e.spot && e.raw_amount != null && e.amount != null
-        && (e.status === "ok" || e.status === "corrected"));
+        && verified(e));
       if (!lines.length) continue;
       let px;
       try {
@@ -446,7 +446,7 @@ async function readPhoto(file, q, page, into = null) {
     $("#readingNote").textContent = "Keep this screen open. It takes about 15–60 seconds, depending on the phone.";
 
     const t0 = performance.now();
-    const res = await ocr.read(page, (stage, p) => { setStage(stage); bump(0.2 + p * 0.75); });
+    const res = await ocr.read(page, (stage, p) => { setStage(stage); bump(0.2 + p * 0.75); }, { twice: true });
     setStage("totals");
     const takenAt = file.lastModified ? new Date(file.lastModified) : new Date();
     // second opinion on every amount (and on lines where none was found) from our own amount reader
@@ -456,6 +456,10 @@ async function readPhoto(file, q, page, into = null) {
       catch (e) { console.warn("amount reader failed; using the first reading only", e); }
     }
     const result = analyse(res.tokens, res.width, res.height, { takenAt, book: await priceBook(into), second });
+    if (!second || res.stats.retryFailed) result.warnings.push({
+      code: "limited_read", severity: "warning",
+      message: "Some reading checks were unavailable. Review the figures against the photo before saving."
+    });
     if (LOCAL) window.__lastRead = { tokens: res.tokens, width: res.width, height: res.height, second };   // for the test hook
     result.warnings = [...qualityWarnings(q), ...result.warnings];
     result.stats.ocr_seconds = Math.round((performance.now() - t0) / 100) / 10;
@@ -547,6 +551,13 @@ async function openResults(s, how = "push") {
   } catch { toast("The photo of this page could not be opened. The figures are fine.", 3500); }
 }
 const entries = () => scan.result.entries;
+const automatic = () => entries().filter(e => e.status === "ok" && !verified(e));
+$("#reviewAll").addEventListener("click", async () => {
+  const pending = automatic();
+  tab = "check";
+  await commit(() => pending.forEach(e => { e.status = "check"; }),
+               () => pending.forEach(e => { e.status = "ok"; }));
+});
 const toCheck = () => entries().filter((e) => e.status === "check");
 
 function recount() {
@@ -562,7 +573,12 @@ function render() {
   $("#dateSource").textContent = { page: "read from the page", "page (year from photo date)": "from the page; year from photo date", photo: "from the photo's date", user: "set by you" }[r.date.source] || r.date.source;
   const nCheck = toCheck().length;
   $("#total").textContent = cedis(r.total);
-  $("#totalNote").textContent = nCheck ? `${nCheck} to check · ${entries().length - nCheck} ok` : "All lines checked";
+  const auto = automatic().length;
+  const checked = entries().filter(verified).reduce((sum, e) => sum + (e.amount || 0), 0);
+  $("#pageLabel").textContent = auto || nCheck ? "ESTIMATED TOTAL" : "TOTAL";
+  $("#totalNote").textContent = `Verified by you: ${cedis(checked)} | ${nCheck} to check | ${auto} auto-read`;
+  $("#reviewAll").hidden = !auto;
+  $("#reviewAll").textContent = `Review ${auto} auto-read line${auto === 1 ? "" : "s"} against photo`;
   $("#nCheck").textContent = nCheck; $("#nAll").textContent = entries().length;
   $("#tabCheck").setAttribute("aria-selected", tab === "check"); $("#tabAll").setAttribute("aria-selected", tab === "all");
   $("#checkList").hidden = tab !== "check"; $("#allList").hidden = tab !== "all";
@@ -605,12 +621,12 @@ function fillCrops() {
 function renderCheck() {
   const list = toCheck();
   if (!list.length) {
-    $("#checkList").innerHTML = `<div class="alldone">All checked<br><span class="muted small">Look over “All”, then save.</span></div>`;
+    $("#checkList").innerHTML = `<div class="alldone">${automatic().length ? "No flagged lines left" : "All detected lines reviewed"}<br><span class="muted small">Check the book for missing sales before saving.</span></div>`;
     return;
   }
   $("#checkList").innerHTML = list.map((e, i) => {
     const alts = e.alternatives.length ? e.alternatives : e.amount != null ? [{ amount: e.amount, reason: "as read" }] : [];
-    const chips = alts.slice(0, 3).map((a, j) =>
+    const chips = alts.slice(0, 4).map((a, j) =>
       `<button data-act="pick" data-id="${esc(e.id)}" data-amount="${a.amount}" class="${j === 0 ? "best" : ""}">${amt(a.amount)}<span class="reason">${esc(shortReason(a.reason))}</span></button>`).join("");
     return `<div class="card ${i === 0 ? "current" : ""}" id="card-${esc(e.id)}">
       <div class="meta"><span>Column ${e.column} · line ${e.row}</span><span>${i + 1} of ${list.length}</span></div>
@@ -633,7 +649,7 @@ function renderAll() {
     html += `<div class="col-head"><span>${c === "0" ? "Added by hand" : "Column " + c}</span><span>${amt(sub)}</span></div>`;
     html += list.map((e) => `<button class="line ${e.status}" data-act="edit" data-id="${esc(e.id)}">
       <span class="n">${e.row}</span><span class="item">${esc(e.item)}</span><span class="q">${e.qty > 1 ? `(${e.qty})` : ""}</span>
-      <span class="amt">${amt(e.amount)}</span><span>${e.status === "check" ? '<b class="st-check" aria-label="to check">!</b>' : e.status === "excluded" ? "–" : '<b class="st-ok" aria-label="checked"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"/></svg></b>'}</span></button>`).join("");
+      <span class="amt">${amt(e.amount)}</span><span>${e.status === "check" ? '<b class="st-check" aria-label="to check">!</b>' : e.status === "excluded" ? "–" : !verified(e) ? '<span aria-label="auto-read">~</span>' : '<b class="st-ok" aria-label="checked"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"/></svg></b>'}</span></button>`).join("");
   }
   html += `<button class="btn outline" data-act="add">+ Add a missed line</button>`;
   $("#allList").innerHTML = html;
@@ -678,6 +694,7 @@ async function commit(change, undo) {
 }
 async function saveEntry(e, change, next) {
   const old = { ...e };
+  change.verified = change.status !== "excluded";
   const diff = await commit(() => Object.assign(e, change), () => { for (const k of Object.keys(e)) delete e[k]; Object.assign(e, old); });
   if (diff == null) return;
   toast(diff ? `Total ${diff > 0 ? "+" : "−"}${amt(Math.abs(diff))}` : "Saved");
@@ -787,13 +804,13 @@ $("#saveBtn").addEventListener("click", async () => {
   const sum = summarise(scans);
   const r = s.result;
   $("#savedTitle").textContent = "Saved: " + fmtDate(day);
-  $("#savedTotal").textContent = cedis(sum.total);
+  $("#savedTotal").textContent = (sum.unchecked ? "Estimate " : "") + cedis(sum.total);
   const corrected = r.entries.filter((e) => e.status === "corrected").length, excl = r.entries.filter((e) => e.status === "excluded").length;
   $("#savedNote").textContent = (pageOnly ? "This page only: the day's other pages could not be loaded, so this is not the day total. " : "")
     + (scans.length > 1 ? `Day total of ${scans.length} pages (this page ${cedis(r.total)}). ` : "")
     + `${r.entries.length} lines · ${corrected} corrected · ${excl} not a sale${n ? ` · ${n} unchecked` : ""}`;
   setCsvLink($("#csvLink"), day, scans, pageOnly);
-  savedDay = { day, total: sum.total, pages: scans.length, pageOnly };
+  savedDay = { day, unchecked: sum.unchecked, total: sum.total, pages: scans.length, pageOnly };
   if (gen === navGen && scan === s) show("saved", "replace");
   else toast("Saved");
 });
@@ -802,7 +819,7 @@ let savedDay = null;
 const dayScans = async (day) => (await allScans()).filter((s) => s.confirmed && s.result.date.value === day).sort((a, b) => (a.id < b.id ? -1 : 1));
 const summarise = (scans) => ({
   total: scans.reduce((a, s) => a + s.result.total, 0),
-  unchecked: scans.reduce((a, s) => a + s.result.stats.to_check, 0),
+  unchecked: scans.reduce((a, s) => a + unreviewed(s), 0),
 });
 
 function setCsvLink(link, day, scans, pageOnly = false) {
@@ -814,8 +831,8 @@ function setCsvLink(link, day, scans, pageOnly = false) {
 $("#copyTotalBtn").addEventListener("click", async () => {
   if (!savedDay) return;
   const text = savedDay.pageOnly
-    ? `${fmtDate(savedDay.day)}, one page (not the day total): ${cedis(savedDay.total)}`
-    : `${fmtDate(savedDay.day)} total: ${cedis(savedDay.total)}${savedDay.pages > 1 ? ` (${savedDay.pages} pages)` : ""}`;
+    ? `${fmtDate(savedDay.day)}, one page (not the day total): ${savedDay.unchecked ? "estimate " : ""}${cedis(savedDay.total)}`
+    : `${fmtDate(savedDay.day)} total: ${savedDay.unchecked ? "estimate " : ""}${cedis(savedDay.total)}${savedDay.pages > 1 ? ` (${savedDay.pages} pages)` : ""}`;
   try { await navigator.clipboard.writeText(text); toast("Copied"); } catch { prompt("Copy this:", text); }
 });
 

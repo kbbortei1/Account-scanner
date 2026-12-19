@@ -81,7 +81,7 @@ export async function createOCR({ base = "./", onProgress = () => {}, preferGPU 
   }
   onProgress("loading", 1);
 
-  async function read(source, progress = () => {}) {
+  async function read(source, progress = () => {}, { twice = tune.twice ?? false } = {}) {
     // source: canvas / ImageBitmap of the page (already oriented); returns tokens
     // in the source's pixel coordinates, like RapidOCR's boxes/txts/scores.
     const W = source.width, H = source.height;
@@ -109,10 +109,42 @@ export async function createOCR({ base = "./", onProgress = () => {}, preferGPU 
     boxes = sortBoxes(boxes);
 
     // ---- recognition, in batches of similar width (as RapidOCR does)
-    const crops = boxes.map((b) => cropInfo(b.points));
+    const stats = { batches: 0, fill: 0, run: 0, decode: 0, cols: 0 };
+    const results = await recognise(boxes.map((b) => cropInfo(b.points)), rgba, w, h, stats,
+      (p) => progress("read", 0.35 + (twice ? 0.3 : 0.6) * p));
+    // read twice: each piece again from a crop grown by a few pixels. A reading that changes
+    // with so small a shift is not sure (the same handwriting, a different answer).
+    const again = new Map();
+    if (twice) {
+      const ids = results.flatMap(([text, score], i) =>
+        score >= TEXT_SCORE && /[0-9].*[0-9]/.test(text) ? [i] : []);
+      try {
+        const extra = await recognise(ids.map(i => cropInfo(grow(boxes[i].points))), rgba, w, h, stats,
+          p => progress("read", 0.65 + 0.3 * p));
+        extra.forEach(([text, score], k) => {
+          if (score >= 0.85 && /[0-9].*[0-9]/.test(text)) again.set(ids[k], text);
+        });
+      } catch (err) {
+        stats.retryFailed = true;
+        console.warn("Wider crop unavailable; keeping first reading", err);
+      }
+    }
+
+    const tokens = [];
+    boxes.forEach((b, i) => {
+      const [text, score] = results[i];
+      if (!text.trim() || score < TEXT_SCORE) return;
+      const quad = b.points.map(([x, y]) => [Math.min(Math.max(x * ratioW, 0), W), Math.min(Math.max(y * ratioH, 0), H)]);
+      const tok = { text, score, quad };
+      if (again.has(i)) tok.alt = again.get(i);
+      tokens.push(tok);
+    });
+    return { tokens, width: W, height: H, stats };
+  }
+
+  async function recognise(crops, rgba, w, h, stats, progress) {
     const order = crops.map((c, i) => i).sort((a, b) => crops[a].ratio - crops[b].ratio);
     const results = new Array(crops.length);
-    const stats = { batches: 0, fill: 0, run: 0, decode: 0, cols: 0 };
     let { bucket, batchSize } = settings();
     for (let s = 0; s < order.length; s += batchSize) {
       const idx = order.slice(s, s + batchSize);
@@ -137,17 +169,9 @@ export async function createOCR({ base = "./", onProgress = () => {}, preferGPU 
       const [, T, C] = t.dims;
       idx.forEach((i, k) => (results[i] = ctcDecode(t.data, k, T, C, keys)));
       stats.batches++; stats.fill += t1 - t0; stats.run += t2 - t1; stats.decode += performance.now() - t2; stats.cols += idx.length * imgW;
-      progress("read", 0.35 + 0.6 * Math.min(1, (s + batchSize) / order.length));
+      progress(Math.min(1, (s + batchSize) / order.length));
     }
-
-    const tokens = [];
-    boxes.forEach((b, i) => {
-      const [text, score] = results[i];
-      if (!text.trim() || score < TEXT_SCORE) return;
-      const quad = b.points.map(([x, y]) => [Math.min(Math.max(x * ratioW, 0), W), Math.min(Math.max(y * ratioH, 0), H)]);
-      tokens.push({ text, score, quad });
-    });
-    return { tokens, width: W, height: H, stats };
+    return results;
   }
 
   // ---- second reader for amounts (our own small model; optional: the app works without it)
@@ -511,6 +535,19 @@ function sortBoxes(boxes) {
 }
 
 // ---------------------------------------------------------------- recognition
+
+// The box grown a little on every side (for the second reading): by a fifth of the line's
+// height along the line and a tenth across it.
+function grow(points) {
+  const [p0, p1, p2, p3] = points;
+  const len = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]) || 1;
+  const wdt = (len(p0, p1) + len(p3, p2)) / 2, hgt = (len(p0, p3) + len(p1, p2)) / 2;
+  const ux = (p1[0] - p0[0] + p2[0] - p3[0]) / 2 / wdt, uy = (p1[1] - p0[1] + p2[1] - p3[1]) / 2 / wdt;
+  const vx = (p3[0] - p0[0] + p2[0] - p1[0]) / 2 / hgt, vy = (p3[1] - p0[1] + p2[1] - p1[1]) / 2 / hgt;
+  const dx = 0.2 * hgt, dy = 0.1 * hgt;
+  return [[p0[0] - dx * ux - dy * vx, p0[1] - dx * uy - dy * vy], [p1[0] + dx * ux - dy * vx, p1[1] + dx * uy - dy * vy],
+    [p2[0] + dx * ux + dy * vx, p2[1] + dx * uy + dy * vy], [p3[0] - dx * ux + dy * vx, p3[1] - dx * uy + dy * vy]];
+}
 
 // Homography taking the straightened crop (0,0)-(w,h) back to the photo.
 function cropInfo(points) {
