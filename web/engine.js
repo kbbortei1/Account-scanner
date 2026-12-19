@@ -254,6 +254,12 @@ export function looksLikeAmount(text) {
 const CLEAN_FORMAT = new RegExp(`^[${WS}]*\\p{Nd}{1,6}\\.00[${WS}]*$`, "u");
 
 /** Ranked readings of a handwritten amount, in whole cedis. */
+// Preserve an explicit half cedi before normalisation removes leading dots.
+export function halfCedi(raw) {
+  const m = /^-?([0-9]{0,6}|[Oo])[.,:\u00b7]5[0Oo]$/.exec((raw ?? "").trim());
+  return m ? Number(m[1].replace(/[Oo]/, "0")) + 0.5 : null;
+}
+
 export function parseAmount(raw) {
   const notes = [];
   const [s, guessed] = normalise(raw);
@@ -267,6 +273,16 @@ export function parseAmount(raw) {
     raw, cleaned: s, candidates, cleanFormat: clean, notes: nts, unusual, best: candidates[0] || null,
   });
 
+  if (/^-?050$/.test(raw.trim())) {
+    add(0.5, 0.95, "possible missing dot");
+    add(50, 0.15, "whole cedis");
+    return reading([...cands.values()], false, ["check the missing dot in 050"], true);
+  }
+  const half = halfCedi(raw);
+  if (half !== null) {
+    add(half, 0.95, "read as written");
+    return reading([...cands.values()], false, [], false);
+  }
   if (!s || !chars(s).some(isDigit)) return reading([], false, ["no digits found"], false);
 
   if (s.includes(".")) {
@@ -336,7 +352,7 @@ export function parseAmount(raw) {
 }
 
 export function formatCedis(value) {
-  return value == null ? "" : `${String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ",")}.00`;
+  return value == null ? "" : value.toLocaleString("en-GH", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 // ---------------------------------------------------------------- dates
@@ -603,6 +619,7 @@ const GLUED_DASH_AMOUNT = /([A-Za-z)\]][0-9]?)[-?][ \t]*([0-9]{1,4}(?:[.:\-,][0-
 function parseFragmentRaw(tok) {
   let text = pyStrip(tok.text.replaceAll("（", "(").replaceAll("）", ")"));
   text = asciiOf(text);
+  text = text.replace(/([A-Za-z)\]])[-\u2013](?=[.,]50$)/, "$1 -");
   // "Rubber(2)-4.00", "Biscuits(1)—1.00": an amount joined to the name by a dash, no space
   // OCR can merge a name, digits from a quantity, and the price ("Ball001-1.00").
   text = text.replace(/([A-Za-z][0-9]{2,})[-\u2013\u2014](?=[0-9]{1,6}[.,:][0-9Oo]{1,2}$)/, "$1 -");
@@ -1046,11 +1063,11 @@ const CLEAN_SECOND = /^[0-9]{1,6}\.00$/;
 // reading can be read (a 1 that may be a 7) and fairly sure, or a clean "12.00" and very sure.
 // Anything else ("73", "601.10") is the amount reader being unsure, and is ignored.
 const DIFFER_MIN = 0.50, DIFFER_SURE = 0.90;
-const STRICT_MONEY = /^[0-9]{1,4}(\.00|00)$/;
+const STRICT_MONEY = /^[0-9]{1,4}(\.(?:00|50)|00)$/;
 // confidences are the reader's least sure character: the whole amount is only as sure as that
 // LEAD_MIN above 1 = the amount reader never puts its value first, it only flags (see pipeline.py)
 const AGREE_MIN = 0.90, LEAD_MIN = 1.01, LEAD_PRIOR = 0.2, LOOK_MIN = 0.70;
-const moneyShaped = (text) => /^-?\p{Nd}{1,4}(?:\.\p{Nd}{2}|00)$/u.test(text);
+const moneyShaped = (text) => halfCedi(text) !== null || /^-?\p{Nd}{1,4}(?:\.\p{Nd}{2}|00)$/u.test(text);
 
 function secondValue(second) {
   if (!second?.length) return [null, 0];
@@ -1100,13 +1117,13 @@ export function choose(line, book, second = null, own = null, saved = null) {
     // then the other lines of this page (never this line itself). A quantity of 10 or
     // more is mostly a misread "(1)" ("11"), so this page's price is not used for it.
     let unit = saved != null ? saved.unitPrice(line.item) : null;
-    if (unit) expected = pyRound(unit * qty);
+    if (unit) expected = pyRoundN(unit * qty, 2);
     else if (book != null && qty < 10) {
       unit = book.unitPrice(line.item, own);
-      if (unit) expected = pyRound(unit * qty);
+      if (unit) expected = pyRoundN(unit * qty, 2);
     }
   }
-  if (expected != null && expected < 1) expected = null;   // never "usually 0.00"
+  if (expected != null && expected <= 0) expected = null;   // never "usually 0.00"
 
   const scored = [];
   for (const c of cands) {
@@ -1124,7 +1141,7 @@ export function choose(line, book, second = null, own = null, saved = null) {
     // (when the first reading is an unusual price and the amount reader's a normal one,
     // "158" against 15.00, the amount reader counts as if it were one of the readings)
     const normal = firstValue / qty > MAX_UNIT_PRICE && MIN_UNIT_PRICE <= sval / qty && sval / qty <= MAX_UNIT_PRICE;
-    if (!(known || normal ? sconf >= DIFFER_MIN : sconf >= DIFFER_SURE && STRICT_MONEY.test(second[0]))) sval = null;
+    if (!(known || normal ? sconf >= DIFFER_MIN : sconf >= DIFFER_SURE && (STRICT_MONEY.test(second[0]) || halfCedi(second[0]) !== null))) sval = null;
   }
   const differ = sval !== null && sval !== firstValue;
   if (differ) {
@@ -1186,23 +1203,23 @@ export function choose(line, book, second = null, own = null, saved = null) {
   }
   if (expected !== null && best.value !== expected) {
     status = "check";
-    reasons.push(`usually ${expected}.00 for this item`);
+    reasons.push(`usually ${expected.toFixed(2)} for this item`);
   }
   if (best.prior < 0.5 && expected !== best.value && !agree) status = "check";
   if (differ) {
     status = "check";
-    reasons.push(`two readings differ: ${firstValue}.00 or ${sval}.00`);
+    reasons.push(`two readings differ: ${firstValue.toFixed(2)} or ${sval.toFixed(2)}`);
   }
   if (again !== null) {
     status = "check";
-    reasons.push(`reads ${again}.00 when read again`);
+    reasons.push(`reads ${again.toFixed(2)} when read again`);
   }
   if (best.value !== written.value && written.value / qty > MAX_UNIT_PRICE) {
     // an unusual written price gave way to a normal one (the usual price, or the amount
     // reader's): never silently: "7100" may really be 71.00
     status = "check";
-    reasons.push(`written like ${written.value}.00, an unusual price`
-      + (expected !== null && best.value === expected ? `: usually ${expected}.00` : ""));
+    reasons.push(`written like ${written.value.toFixed(2)}, an unusual price`
+      + (expected !== null && best.value === expected ? `: usually ${expected.toFixed(2)}` : ""));
   }
   if (qty >= 10) {
     status = "check";   // a big quantity is big money, and often a misread "(1)"
@@ -1263,6 +1280,14 @@ export function choose(line, book, second = null, own = null, saved = null) {
       if (i >= 0) ordered.splice(i, 1);
       ordered.splice(pos++, 0, { value, reason });
     }
+  }
+  // Bare "50" may be 50 cedis. Never silently move its decimal point.
+  if (/^\d{0,3}50$/.test(line.amountRaw.trim())) {
+    const cents = Number(line.amountRaw) / 100;
+    status = "check";
+    reasons.push("check whether the last 50 means pesewas");
+    if (!ordered.some(c => c.value === cents))
+      ordered.splice(1, 0, { value: cents, reason: "possible missing dot" });
   }
   const alts = ordered.slice(0, 4).map((c) => ({ amount: c.value, reason: c.reason }));
   return [best.value, alts, status, reasons, pyRoundN(confidence, 2)];

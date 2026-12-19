@@ -85,7 +85,7 @@ async function priceBook(except = null) {
   const when = (s) => s.created || "";   // when the page was read: re-saving does not reorder
   for (const s of scans.filter((x) => x.confirmed && x.id !== except).sort((x, y) => (when(x) < when(y) ? -1 : when(x) > when(y) ? 1 : 0))) {
     for (const e of s.result.entries) {
-      if (verified(e) && Number.isInteger(e.amount) && e.amount && e.item && e.item !== "?") book.add(e.item, e.amount / (e.qty || 1));
+      if (verified(e) && e.amount && e.item && e.item !== "?") book.add(e.item, e.amount / (e.qty || 1));
     }
   }
   return book;
@@ -590,6 +590,10 @@ function render() {
   $("#tabCheck").setAttribute("aria-selected", tab === "check"); $("#tabAll").setAttribute("aria-selected", tab === "all");
   $("#checkList").hidden = tab !== "check"; $("#allList").hidden = tab !== "all";
   $("#warnings").innerHTML = (r.warnings || []).map((w) => `<div class="warn">${esc(w.message)}</div>`).join("");
+  if (missing) {
+    const omitted = toCheck().filter(e => e.amount == null).map(e => "Column " + e.column + ", line " + e.row + " (" + e.item + ")");
+    $("#warnings").insertAdjacentHTML("afterbegin", '<div class="warn">Left out of this total: ' + esc(omitted.join(" / ")) + '</div>');
+  }
   $("#saveBtn").textContent = scan.confirmed ? "Save changes" : "Confirm & save";
   $("#secondLabel").textContent = (r.stats.photos || 1) > 1 ? "Add another photo of this page" : "Double-check with a second photo";
   renderCheck(); renderAll(); updateCash(); fillCrops();
@@ -652,8 +656,9 @@ function renderAll() {
   for (const e of entries()) (cols[e.column] ||= []).push(e);
   let html = "";
   for (const [c, list] of Object.entries(cols)) {
+    const counted = list.filter(e => e.status !== "excluded" && e.amount != null).length;
     const sub = list.filter((e) => e.status !== "excluded").reduce((a, e) => a + (e.amount || 0), 0);
-    html += `<div class="col-head"><span>${c === "0" ? "Added by hand" : "Column " + c}</span><span>${amt(sub)}</span></div>`;
+    html += `<div class="col-head"><span>${c === "0" ? "Added by hand" : "Column " + c} (${counted} counted)</span><span>${amt(sub)}</span></div>`;
     html += list.map((e) => `<button class="line ${e.status}" data-act="edit" data-id="${esc(e.id)}">
       <span class="n">${e.row}</span><span class="item">${esc(e.item)}</span><span class="q">${e.qty > 1 ? `(${e.qty})` : ""}</span>
       <span class="amt">${amt(e.amount)}</span><span>${e.status === "check" ? '<b class="st-check" aria-label="to check">!</b>' : e.status === "excluded" ? "–" : !verified(e) ? '<span aria-label="auto-read">~</span>' : '<b class="st-ok" aria-label="checked"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"/></svg></b>'}</span></button>`).join("");

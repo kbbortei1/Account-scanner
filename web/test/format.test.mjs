@@ -64,10 +64,10 @@ test("unconfirmed large amounts stay out even with a misread quantity", () => {
   assert.equal(checkScan(s).result.total, 600);
 });
 
-test("pesewas survive confirmation and export", () => {
+test("legacy pesewas count before confirmation and survive export", () => {
   const e = {amount:1, raw_amount:"1.50", status:"ok", reasons:[], alternatives:[]};
   const s = {result:{stats:{},entries:[e]}};
-  assert.equal(checkScan(s).result.total, 0);
+  assert.equal(checkScan(s).result.total, 1.5);
   assert.equal(e.alternatives[0].amount, 1.5);
   Object.assign(e, {amount:moneyInput("1.50"), status:"corrected"});
   assert.equal(checkScan(s).result.total, 1.5);

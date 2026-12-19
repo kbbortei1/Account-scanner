@@ -1,6 +1,7 @@
+import { halfCedi } from "./engine.js";
 // Small helpers shared by the app and its tests (no page or storage access here).
 
-// Amounts in the book are whole cedis. Accept "1250", "1,250" or "1250.00"; refuse
+// Parse the whole-cedi component. Accept "1250", "1,250" or "1250.00"; refuse
 // anything else (like "12.50") instead of guessing what was meant.
 export function wholeAmount(value) {
   const m = /^(?:GH₵|GHS|₵)?\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.0{1,2})?$/i.exec(String(value ?? "").trim());
@@ -19,7 +20,8 @@ export const verified = e => ["corrected", "added"].includes(e.status) || (e.sta
 export const unreviewed = s => s.result.entries.filter(e => e.status !== "excluded" && !verified(e)).length;
 
 export function moneyInput(value) {
-  const parts = /^([\d,]+)(?:\.(\d{1,2}))?$/.exec(String(value).trim());
+  const input = String(value).trim().replace(/^\./, "0.");
+  const parts = /^([\d,]+)(?:\.(\d{1,2}))?$/.exec(input);
   if (!parts) return null;
   const units = wholeAmount(parts[1]);
   if (units === null || units > 9999999) return null;
@@ -36,9 +38,18 @@ export function checkScan(scan) {
   let cents = 0;
   for (const e of r.entries) {
     if (e.status === "excluded") continue;
+    const half = halfCedi(e.raw_amount);
+    if (!verified(e) && half !== null && !excessive(half, e.qty) && e.amount !== half) {
+      // Restore legacy drafts that zeroed the pesewas or omitted the entire sale.
+      e.amount = half;
+      delete e.held;
+      e.status = "check";
+      e.reasons = ["Included with 50 pesewas. Check against the photo."];
+      e.alternatives = [{ amount: half, reason: "with pesewas" }, ...e.alternatives.filter(a => a.amount !== half)];
+    }
     if (!verified(e) && e.amount != null) {
       const decimal = /^(\d+)[.,](\d{2})$/.exec(e.raw_amount || "");
-      const fraction = decimal && Number(decimal[2]) > 0 && Number(decimal[1]) < 500;
+      const fraction = half === null && decimal && Number(decimal[2]) > 0 && Number(decimal[1]) < 500;
       if (excessive(e.amount, e.qty) || fraction) {
         e.status = "check";
         e.held = e.amount;

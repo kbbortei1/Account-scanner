@@ -132,7 +132,7 @@ export function mergeResults(a, b) {
         } else {
           e.alternatives = offer(e.alternatives, eb.amount, "second photo");
           e.reasons.push(eb.amount == null ? "no amount found in the second photo"
-            : `the second photo reads ${eb.amount}.00`);
+            : `the second photo reads ${eb.amount.toFixed(2)}`);
         }
       } else if (ea.status === "check" || eb.status === "check") {
         e.status = "check";
