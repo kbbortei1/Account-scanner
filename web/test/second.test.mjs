@@ -23,8 +23,8 @@ test("agreeing when the first reader saw no point keeps the doubt", () => {
   assert.equal(readTwice("120", ["12.00", 0.99])[2], "check");
 });
 
-test("different readings offer both amounts; a sure 7 for a 1 goes first at 0.90", () => {
-  for (const [confidence, order] of [[0.89, [1, 7]], [0.90, [7, 1]]]) {
+test("different readings flag the line and offer both amounts; what was read stays first", () => {
+  for (const [confidence, order] of [[0.89, [1, 7]], [0.99, [1, 7]]]) {
     const [amount, alts, status, reasons] = readTwice("1.00", ["7.00", confidence]);
     assert.equal(amount, order[0]);
     assert.deepEqual(alts.map((a) => a.amount).slice(0, 2), order);

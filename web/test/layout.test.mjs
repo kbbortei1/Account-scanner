@@ -45,3 +45,9 @@ test("the amount at the end of the line is its total (nothing multiplied)", () =
     assert.ok(!r.entries.some((e) => e.item === "?"));
   }
 });
+
+test("an amount joined to the name by a dash", () => {
+  const r = page([["Rubber(2)-4.00", []], ["Kivo(1)-1.00", []], ["Biscuits(1)—1.00", []], ["AtsMil0-3.00", []]]);
+  const got = Object.fromEntries(r.entries.slice(0, 4).map((e) => [e.item, [e.amount, e.qty]]));
+  assert.deepEqual(got, { Rubber: [4, 2], Kivo: [1, 1], Biscuits: [1, 1], AtsMil0: [3, 1] });
+});

@@ -35,6 +35,15 @@ def _candidates(raw: str) -> list[date]:
     parts = [p for p in digits.split("/") if p]
     if len(parts) == 3:
         try_add(*parts)
+    if len(parts) == 2:
+        # one slash seen, the other read as '1': "19/12126" = 19/12/26, "19112/26" = 19/12/26
+        a, b = parts
+        for ml in (1, 2):
+            if len(b) > ml + 2 and b[ml] == "1":
+                try_add(a, b[:ml], b[ml + 1:])
+        for dl in (1, 2):
+            if len(a) > dl + 1 and a[dl] == "1":
+                try_add(a[:dl], a[dl + 1:], b)
     flat = digits.replace("/", "")
     # slashes read as '1': D{1,2} 1 M{1,2} 1 Y{2,4}, or slashes dropped entirely
     for dl in (1, 2):

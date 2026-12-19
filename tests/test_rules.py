@@ -146,9 +146,9 @@ def test_agreeing_when_the_first_reader_saw_no_point_keeps_the_doubt():
     assert _read_twice("120", ("12.00", 0.99))[2] == "check"
 
 
-@pytest.mark.parametrize("confidence,order", [(0.89, [1, 7]), (0.90, [7, 1])])
+@pytest.mark.parametrize("confidence,order", [(0.89, [1, 7]), (0.99, [1, 7])])
 def test_second_differs(confidence, order):
-    # "1.00" can also be read as 7.00 (a 7 without a long top bar): a sure second reading goes first
+    # "1.00" can also be read as 7.00: the line is flagged and 7.00 offered, but what was read stays first
     amount, alts, status, reasons, _ = _read_twice("1.00", ("7.00", confidence))
     assert amount == order[0] and status == "check"
     assert [a["amount"] for a in alts][:2] == order
@@ -252,3 +252,17 @@ def test_the_amount_at_the_end_of_the_line_is_its_total(rows):
 def test_amounts_are_never_multiplied():
     from system_a.amounts import parse_amount
     assert 28 not in [c.value for c in parse_amount("14.00x2").candidates]
+
+
+def test_amount_joined_to_the_name_by_a_dash():
+    # "Rubber(2)-4.00": no space between name, quantity and amount; "Kivo(1)-1.00" is 1.00, not 1001
+    r = _page([("Rubber(2)-4.00", []), ("Kivo(1)-1.00", []), ("Biscuits(1)—1.00", []), ("AtsMil0-3.00", [])])
+    got = {e["item"]: (e["amount"], e["qty"]) for e in r["entries"][:4]}
+    assert got == {"Rubber": (4, 2), "Kivo": (1, 1), "Biscuits": (1, 1), "AtsMil0": (3, 1)}
+
+
+@pytest.mark.parametrize("raw", ["19/12126", "19112/26"])
+def test_date_with_one_slash_read_as_1(raw):
+    from system_a.dates import find_date
+    d = find_date([raw], datetime(2026, 12, 19))
+    assert d.value.isoformat() == "2026-12-19" and d.source == "page"

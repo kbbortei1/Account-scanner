@@ -72,6 +72,9 @@ def split_across_columns(tok: Token) -> list[Token]:
     return [tok]
 
 
+_GLUED_DASH_AMOUNT = re.compile(r"([A-Za-z)\]][0-9]?)[-?][ \t]*([0-9]{1,4}(?:[.:,][0-9OoUuWw]{1,2}|00))$")
+
+
 def _ascii(text: str) -> str:
     """Full-width brackets made normal, other non-ASCII marks ("·") made "?"; same length."""
     return "".join(c if ord(c) < 128 else "?" for c in text.replace("（", "(").replace("）", ")"))
@@ -80,6 +83,8 @@ def _ascii(text: str) -> str:
 def parse_fragment(tok: Token) -> Fragment:
     """Split one OCR fragment into item words, quantity and amount."""
     text = _ascii(tok.text.replace("（", "(").replace("）", ")").strip())
+    # "Rubber(2)-4.00", "Biscuits(1)—1.00": an amount joined to the name by a dash, no space
+    text = _GLUED_DASH_AMOUNT.sub(r"\1 -\2", text)
     frag = Fragment(tok)
     words = text.split()
 

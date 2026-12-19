@@ -369,6 +369,12 @@ function dateCandidates(raw) {
 
   const parts = digits.split("/").filter(Boolean);
   if (parts.length === 3) tryAdd(...parts);
+  if (parts.length === 2) {
+    // one slash seen, the other read as '1': "19/12126" = 19/12/26, "19112/26" = 19/12/26
+    const [a, b] = parts;
+    for (const ml of [1, 2]) if (b.length > ml + 2 && b[ml] === "1") tryAdd(a, b.slice(0, ml), b.slice(ml + 1));
+    for (const dl of [1, 2]) if (a.length > dl + 1 && a[dl] === "1") tryAdd(a.slice(0, dl), a.slice(dl + 1), b);
+  }
   const flat = digits.replaceAll("/", "");
   // slashes read as '1': D{1,2} 1 M{1,2} 1 Y{2,4}, or slashes dropped entirely
   for (const dl of [1, 2]) {
@@ -567,9 +573,13 @@ export function splitAcrossColumns(tokIn) {
   return [tok];
 }
 
+const GLUED_DASH_AMOUNT = /([A-Za-z)\]][0-9]?)[-?][ \t]*([0-9]{1,4}(?:[.:,][0-9OoUuWw]{1,2}|00))$/;
+
 function parseFragmentRaw(tok) {
   let text = pyStrip(tok.text.replaceAll("（", "(").replaceAll("）", ")"));
   text = chars(text).map((c) => (c.codePointAt(0) < 128 ? c : "?")).join("");
+  // "Rubber(2)-4.00", "Biscuits(1)—1.00": an amount joined to the name by a dash, no space
+  text = text.replace(GLUED_DASH_AMOUNT, "$1 -$2");
   const frag = new Fragment(tok);
   let words = pySplit(text);
 
@@ -993,7 +1003,8 @@ const CLEAN_SECOND = /^[0-9]{1,6}\.00$/;
 const DIFFER_MIN = 0.50, DIFFER_SURE = 0.90;
 const STRICT_MONEY = /^[0-9]{1,4}(\.00|00)$/;
 // confidences are the reader's least sure character: the whole amount is only as sure as that
-const AGREE_MIN = 0.90, LEAD_MIN = 0.90, LEAD_PRIOR = 0.2, LOOK_MIN = 0.70;
+// LEAD_MIN above 1 = the amount reader never puts its value first, it only flags (see pipeline.py)
+const AGREE_MIN = 0.90, LEAD_MIN = 1.01, LEAD_PRIOR = 0.2, LOOK_MIN = 0.70;
 const moneyShaped = (text) => /^-?\p{Nd}{1,4}(?:\.\p{Nd}{2}|00)$/u.test(text);
 
 function secondValue(second) {

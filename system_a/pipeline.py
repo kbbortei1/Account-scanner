@@ -65,7 +65,10 @@ class ScanResult:
 # Second opinion from our own amount reader (system_a/amount_reader.py)
 AGREE_MIN = 0.90        # agreeing readings clear "hard to read" doubts only above this confidence
 # (confidences are the reader's least sure character: the whole amount is only as sure as that)
-LEAD_MIN = 0.90         # when the readers differ, the amount reader's value goes first only above this...
+# When the readers differ, the amount reader's value goes first only above LEAD_MIN. Off (above 1)
+# for now: the general amount reader mixes up 4/9 and 5/6, and on the test pages the totals came
+# out closer when it only flags the line and offers its value as a choice.
+LEAD_MIN = 1.01
 LEAD_PRIOR = 0.2        # ...and only if the first reading can also be read that way (e.g. a 1 that may be a 7)
 LOOK_MIN = 0.70         # an amount found by looking again is used only above this
 # A differing second reading counts (flags the line) only if it is one of the ways the first

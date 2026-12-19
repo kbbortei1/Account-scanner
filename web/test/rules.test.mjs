@@ -85,3 +85,12 @@ test("word with look-alike letters is not an amount", () => {
   assert.equal(looksLikeAmount("ricell-1"), false);
   for (const ok of ["40u", "S.00", "4W", "30n0", "12.00", "4800"]) assert.equal(looksLikeAmount(ok), true, ok);
 });
+
+test("a date with one slash read as 1", async () => {
+  const { findDate } = await import("../engine.js");
+  for (const raw of ["19/12126", "19112/26"]) {
+    const d = findDate([raw], new Date(2026, 11, 19));
+    assert.equal(d.value, "2026-12-19", raw);
+    assert.equal(d.source, "page");
+  }
+});
