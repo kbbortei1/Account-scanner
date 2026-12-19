@@ -35,7 +35,7 @@ async function pickBackend(preferGPU) {
   try { return (await navigator.gpu.requestAdapter()) ? "webgpu" : "wasm"; } catch { return "wasm"; }
 }
 
-export async function createOCR({ base = "./", onProgress = () => {}, preferGPU = true, tune = {} } = {}) {
+export async function createOCR({ base = "./", onProgress = () => {}, preferGPU = true, tune = {}, amountModel = null } = {}) {
   const root = new URL(base, location.href);
   let backend = await pickBackend(preferGPU);
   if (!globalThis.ort) {
@@ -150,7 +150,158 @@ export async function createOCR({ base = "./", onProgress = () => {}, preferGPU 
     return { tokens, width: W, height: H, stats };
   }
 
-  return { read, get backend() { return useGPU ? "webgpu" : "wasm"; } };
+  // ---- second reader for amounts (our own small model; optional: the app works without it)
+  // A reader file is used only if it really is an amount reader: same input, same alphabet.
+  async function amountSession(bytes) {
+    const notReader = "That file is not an Account Scanner amount reader.";
+    let s;
+    try { s = await ort.InferenceSession.create(new Uint8Array(bytes), cpu); }
+    catch (e) { console.warn(e); throw new Error(notReader); }
+    const x = new ort.Tensor("float32", new Float32Array(AMOUNT.height * AMOUNT.width), [1, 1, AMOUNT.height, AMOUNT.width]);
+    const out = Object.values(await s.run({ [s.inputNames[0]]: x }))[0];
+    const [n, T, C] = out.dims;
+    if (s.inputNames.length !== 1 || n !== 1 || T !== AMOUNT.width / 4 || C !== AMOUNT.alphabet.length + 1) {
+      try { await s.release?.(); } catch {}
+      throw new Error(notReader);
+    }
+    return s;
+  }
+  async function generalAmountSession() {
+    const r = await fetch(new URL(AMOUNT.file, root));
+    if (!r.ok) return null;                      // not published yet: the app works without it
+    return amountSession(await r.arrayBuffer());
+  }
+  // the owner's own model (trained on their pages, kept on the phone) wins over the general one
+  let amount = null, amountKind = null;
+  if (amountModel) {
+    try { amount = await amountSession(amountModel); amountKind = "personal"; }
+    catch (e) { console.warn("personal amount reader could not be loaded", e); }
+  }
+  if (!amount) {
+    try { amount = await generalAmountSession(); amountKind = amount ? "general" : null; }
+    catch (e) { console.warn("amount reader not available", e); }
+  }
+
+  // Swap only the small amount reader (the big models stay loaded). bytes = null: back to the general one.
+  // Throws, keeping the current reader, if the file is not an amount reader.
+  async function setAmountModel(bytes) {
+    const next = bytes ? await amountSession(bytes) : await generalAmountSession().catch(() => null);
+    amount = next;                               // a read already running keeps the session it started with
+    amountKind = next ? (bytes ? "personal" : "general") : null;
+    return amountKind;
+  }
+
+  async function readAmounts(source, quads) {
+    // source: the page canvas; quads in its pixel coordinates. Returns [text, confidence] per quad.
+    const session = amount;
+    if (!session || !quads.length) return null;
+    // read the canvas's own pixels (no full-size copy) when it has a 2D context
+    const ctx = typeof source.getContext === "function" ? source.getContext("2d") : null;
+    const pixels = (ctx || drawTo(source, source.width, source.height).getContext("2d"))
+      .getImageData(0, 0, source.width, source.height);
+    const plane = AMOUNT.height * AMOUNT.width, results = [];
+    for (let s = 0; s < quads.length; s += AMOUNT.batch) {        // small batches: little memory on phones
+      const part = quads.slice(s, s + AMOUNT.batch);
+      const x = new Float32Array(part.length * plane);
+      part.forEach((q, k) => fillAmountInput(x, k * plane, q, pixels.data, pixels.width, pixels.height));
+      const out = Object.values(await session.run({ [session.inputNames[0]]: new ort.Tensor("float32", x, [part.length, 1, AMOUNT.height, AMOUNT.width]) }))[0];
+      const [, T, C] = out.dims;
+      part.forEach((_, k) => results.push(amountDecode(out.data, k, T, C)));
+    }
+    return results;
+  }
+
+  return { read, readAmounts, setAmountModel, get hasAmountReader() { return !!amount; }, get amountReader() { return amountKind; }, get backend() { return useGPU ? "webgpu" : "wasm"; } };
+}
+
+// The pixels of a page picture (read once, then cut many amounts from it).
+export function pixelsOf(source) {
+  return drawTo(source, source.width, source.height).getContext("2d").getImageData(0, 0, source.width, source.height);
+}
+
+// A level picture of one amount (12% margin, outH pixels high), for training exports.
+// src: ImageData from pixelsOf(); returns an ImageData.
+export function cropAmount(src, quad, outH = 64) {
+  const q = quad;
+  const len = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const qw = Math.max(Math.trunc(Math.max(len(q[0], q[1]), len(q[3], q[2]))), 2);
+  const qh = Math.max(Math.trunc(Math.max(len(q[0], q[3]), len(q[1], q[2]))), 2);
+  const p = AMOUNT.pad * qh;
+  const cw = qw + 2 * p, ch = qh + 2 * p;
+  const [a, b, c, d, e, f, g, hh] = homography([[p, p], [p + qw, p], [p + qw, p + qh], [p, p + qh]], q);
+  const H = outH, W = Math.max(1, Math.round((cw * H) / ch));
+  const img = new ImageData(W, H);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const u = ((x + 0.5) * cw) / W - 0.5, v = ((y + 0.5) * ch) / H - 0.5;
+      const den = g * u + hh * v + 1;
+      const [R, G, B] = bilinear(src.data, src.width, src.height, (a * u + b * v + c) / den, (d * u + e * v + f) / den);
+      const i = (y * W + x) * 4;
+      img.data[i] = R; img.data[i + 1] = G; img.data[i + 2] = B; img.data[i + 3] = 255;
+    }
+  }
+  return img;
+}
+
+// The amount reader's input: the amount straightened with 12% margin, grey, 32 high,
+// right-padded to 192 wide (same as system_a/amount_reader.py and training/synth.py).
+// The model file name changes with every new general model, so phones never keep an old one.
+const AMOUNT = { height: 32, width: 192, pad: 0.12, alphabet: "0123456789.-", batch: 16, file: "models/amount-1.onnx" };
+
+function fillAmountInput(x, off, quad, rgba, w, h) {
+  const q = quad;
+  const len = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const qw = Math.max(Math.trunc(Math.max(len(q[0], q[1]), len(q[3], q[2]))), 2);
+  const qh = Math.max(Math.trunc(Math.max(len(q[0], q[3]), len(q[1], q[2]))), 2);
+  const p = AMOUNT.pad * qh;
+  const cw = Math.trunc(qw + 2 * p), ch = Math.trunc(qh + 2 * p);
+  const Hm = homography([[p, p], [p + qw, p], [p + qw, p + qh], [p, p + qh]], q);
+  const [a, b, c, d, e, f, g, hh] = Hm;
+  const H = AMOUNT.height, W = AMOUNT.width;
+  const nw = Math.max(1, Math.min(W, pyRound((cw * H) / ch)));
+  const sx = cw / nw, sy = ch / H;
+  const kx = Math.max(1, Math.ceil(sx)), ky = Math.max(1, Math.ceil(sy));   // average k x k samples (like INTER_AREA)
+  const grey = new Float32Array(H * nw);
+  for (let y = 0; y < H; y++) {
+    for (let xo = 0; xo < nw; xo++) {
+      let sum = 0;
+      for (let j = 0; j < ky; j++) {
+        for (let i = 0; i < kx; i++) {
+          const u = Math.min(Math.max((xo + (i + 0.5) / kx) * sx - 0.5, 0), cw - 1);
+          const v = Math.min(Math.max((y + (j + 0.5) / ky) * sy - 0.5, 0), ch - 1);
+          const den = g * u + hh * v + 1;
+          const [R, G, B] = bilinear(rgba, w, h, (a * u + b * v + c) / den, (d * u + e * v + f) / den);
+          sum += 0.299 * R + 0.587 * G + 0.114 * B;
+        }
+      }
+      grey[y * nw + xo] = Math.round(sum / (kx * ky));
+    }
+  }
+  let fill = 255;
+  if (nw > 3) {
+    const last = [];
+    for (let y = 0; y < H; y++) for (let xo = nw - 3; xo < nw; xo++) last.push(grey[y * nw + xo]);
+    last.sort((m, n) => m - n);
+    const mid = last.length >> 1;
+    fill = Math.trunc(last.length % 2 ? last[mid] : (last[mid - 1] + last[mid]) / 2);
+  }
+  for (let y = 0; y < H; y++) {
+    for (let xo = 0; xo < W; xo++) x[off + y * W + xo] = (xo < nw ? grey[y * nw + xo] : fill) / 127.5 - 1;
+  }
+}
+
+function amountDecode(data, k, T, C) {
+  // output is log-probabilities over blank + alphabet; confidence = the least sure kept character
+  let text = "", low = 1, n = 0, prev = 0;
+  const base = k * T * C;
+  for (let t = 0; t < T; t++) {
+    let best = 0, bestV = -Infinity;
+    const o = base + t * C;
+    for (let c = 0; c < C; c++) { const v = data[o + c]; if (v > bestV) { bestV = v; best = c; } }
+    if (best !== 0 && best !== prev) { text += AMOUNT.alphabet[best - 1]; low = Math.min(low, Math.exp(bestV)); n++; }
+    prev = best;
+  }
+  return [text, n ? low : 0];
 }
 
 async function fetchWithProgress(url, onProgress, expected = 0) {

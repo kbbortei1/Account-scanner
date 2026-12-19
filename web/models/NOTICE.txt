@@ -4,3 +4,8 @@ converted to ONNX by RapidOCR (https://github.com/RapidAI/RapidOCR), Apache 2.0.
 
 rec.onnx is trimmed to the characters a sales book uses (digits, English letters,
 punctuation) by scripts/prune_rec_model.py; rec_keys.json lists them.
+
+amount-1.onnx (and training/amount-1.pt): the Account Scanner amount reader, trained by
+this project (training/) only on generated amounts drawn with Google Fonts handwriting
+fonts (SIL Open Font License) and MNIST digits (Yann LeCun and Corinna Cortes, CC BY-SA 3.0).
+No photos of anyone's book were used to train it.

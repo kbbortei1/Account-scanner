@@ -19,7 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from system_a.ocr import Token  # noqa: E402
-from system_a.pipeline import analyse  # noqa: E402
+from system_a.layout import build_layout  # noqa: E402
+from system_a.pipeline import _choose, _spot_lines, analyse, reading_spots  # noqa: E402
 from system_a.pricebook import PriceBook  # noqa: E402
 
 TAKEN_AT = datetime(2026, 12, 19, 9, 0)
@@ -43,12 +44,26 @@ def perturb(rng: random.Random, tokens: list[dict]) -> list[dict]:
     return out
 
 
-def run(tokens: list[dict], w: int, h: int, taken_at, book: dict | None) -> dict:
+def fuzz_reading(rng: random.Random, line):
+    value = _choose(line, None)[0]
+    options = {14: "14.00", 7: "700", 4: "4.00"}
+    money = rng.choice([text for amount, text in options.items() if amount != value])
+    text = rng.choice([None, "", "-", f"{value}.00" if value else money, money, money])
+    return None if text is None else [text, rng.randint(50, 100) / 100]
+
+
+def run(tokens: list[dict], w: int, h: int, taken_at, book: dict | None, rng=None) -> dict:
     pb = None
     if book is not None:
         pb = PriceBook(None)
         pb.items = json.loads(json.dumps(book))
-    return analyse([Token.from_dict(t) for t in tokens], w, h, taken_at=taken_at, book=pb).to_dict()
+    page = [Token.from_dict(t) for t in tokens]
+    case = {"spots": reading_spots(page, w, h)}
+    if rng is not None:
+        lines = _spot_lines(build_layout(page, w, h).lines)
+        case["second"] = [fuzz_reading(rng, line) for line in lines]
+    case["result"] = analyse(page, w, h, taken_at=taken_at, book=pb, second=case.get("second")).to_dict()
+    return case
 
 
 def main() -> None:
@@ -67,9 +82,10 @@ def main() -> None:
         for taken in (None, TAKEN_AT):
             cases.append({"name": f"{p.name} taken={taken}", "file": p.name, "w": d["w"], "h": d["h"],
                           "taken_at": taken.isoformat() if taken else None, "book": None,
-                          "result": run(d["tokens"], d["w"], d["h"], taken, None)})
+                          **run(d["tokens"], d["w"], d["h"], taken, None)})
 
     rng = random.Random(args.seed)
+    second_rng = random.Random(f"second-{args.seed}")
     for n in range(args.fuzz):
         d = loaded[n % len(loaded)]
         toks = perturb(rng, d["tokens"])
@@ -78,7 +94,7 @@ def main() -> None:
         if n % 3 == 0:
             # a saved book learned from the clean page, plus some odd prices
             pb = PriceBook(None)
-            for e in run(d["tokens"], d["w"], d["h"], TAKEN_AT, None)["entries"]:
+            for e in run(d["tokens"], d["w"], d["h"], TAKEN_AT, None)["result"]["entries"]:
                 if e["amount"] is not None:
                     pb.add(e["item"], e["amount"] / (e["qty"] or 1))
                     if rng.random() < 0.3:
@@ -86,7 +102,7 @@ def main() -> None:
             book = pb.items
         cases.append({"name": f"fuzz {n}", "file": None, "tokens": toks, "w": d["w"], "h": d["h"],
                       "taken_at": taken.isoformat() if taken else None, "book": book,
-                      "result": run(toks, d["w"], d["h"], taken, book)})
+                      **run(toks, d["w"], d["h"], taken, book, second_rng)})
 
     Path(args.out).write_text(json.dumps({"cases": cases}), encoding="utf-8")
     print(f"wrote {len(cases)} cases to {args.out}")

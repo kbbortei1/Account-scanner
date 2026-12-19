@@ -506,7 +506,9 @@ export class PriceBook {
 
 const QTY_ONLY = new RegExp(`^[\\(\\[{]?[${WS}]*([0-9Iil|]{0,2})[${WS}]*[\\)\\]}lI|]?[${WS}]*-?$`);
 const QTY_IN_TEXT = new RegExp(`[\\(\\[{][${WS}]*([0-9Iil|SsOoDd]{1,2})[${WS}]*(?:[\\)\\]}lI|1-]|$)`, "g");
-const QTY_AMOUNT_GLUED = /^[\(\[{]([0-9])\)?([0-9]{1,4}[.:\-·,][0-9OoUuWw]{1,2}.*)$/;
+// "(13.00" = "(1) 3.00"; also "(.1300" = "(1) 300": a number ending in 00 is money even
+// when the dot was not seen
+const QTY_AMOUNT_GLUED = /^[\(\[{][.,:]?([0-9])\)?([0-9]{1,4}(?:[.:\-·,][0-9OoUuWw]{1,2}.*|00))$/;
 const BARE_QTY = new RegExp(`[${WS}]([0-9Il|]{1,2})$`);
 const ITEM_TAIL = new RegExp(`[${WS}\\-–(]+$`);
 const LEAK_PREFIX = new RegExp(`^[^A-Za-z]*[${WS}]+`);
@@ -640,6 +642,8 @@ export class Line {
     this.column = column;
     this.row = row;
     this.special = special;     // e.g. "cash_at_hand"
+    this.amountQuad = null;
+    this.lookQuad = null;
     this.orphan = orphan;       // amount with no item name next to it
   }
   get bbox() {
@@ -676,6 +680,48 @@ class Geometry {
     const ang = this.angleAt(t.cx, t.cy);
     return t.cy + Math.tan(ang) * (xRef - t.cx);
   }
+}
+
+const SQUIGGLE_TAIL = / ([uUwWmMnNoO0]{1,3})$/;  // whitespace already collapsed
+const MONEY_RAW = new RegExp(`(?:[.:\\-·,][${WS}]*[0-9OoUuWw]{1,2}|00|[0-9][wWmn])[${WS}]*$`);
+const isMoney = (raw) => MONEY_RAW.test(raw || "");
+
+function quadList(q) {
+  return q.map(([x, y]) => [pyRoundN(x, 1), pyRoundN(y, 1)]);
+}
+
+// Full-width brackets made normal, other non-ASCII marks ("·") made "?"; one character per code point.
+const asciiOf = (s) => chars(s.replaceAll("（", "(").replaceAll("）", ")")).map((c) => (c.codePointAt(0) < 128 ? c : "?")).join("");
+
+function amountQuad(line) {
+  const { amountRaw: raw, amountToken: t } = line;
+  if (raw === null) return null;
+  if (t && pyStrip(asciiOf(t.text)).replace(/^[-?]+/, "") === raw) return quadList(t.quad);
+  const tokens = [...line.tokens].reverse();
+  if (t) tokens.unshift(t);
+  for (const tok of tokens) {
+    const text = asciiOf(tok.text);          // the parser saw "7·00" as "7?00"
+    const i = text.lastIndexOf(raw);         // all ASCII now: index = character count
+    if (i < 0) continue;
+    // one character of margin each side: handwriting is not evenly spaced,
+    // and a cut-off first digit ("10.00" seen as "0.00") is worse than a stray mark
+    return quadList(subToken(tok, Math.max(0, i - 1), Math.min(cpLen(tok.text), i + cpLen(raw) + 1), raw).quad);
+  }
+  return null;
+}
+
+function lookQuad(line, lookFrom, geo, edges, width, height) {
+  const h = geo.h;
+  const last = line.tokens.reduce((a, b) => b.x1 > a.x1 ? b : a);
+  const xs = lookFrom ?? (last.x1 + 0.1 * h);
+  const edge = edges.find((e) => e > last.x0 + 2 * h);
+  const xe = Math.min(xs + 7 * h, edge === undefined ? width : edge - 0.1 * h, width);
+  if (xe - xs < 2 * h) return null;
+  const slope = Math.tan(geo.angleAt(last.cx, last.cy));
+  const yAt = (x) => last.cy + slope * (x - last.cx);
+  const top = 0.8 * h, bot = 0.7 * h;
+  const q = [[xs, yAt(xs) - top], [xe, yAt(xe) - top], [xe, yAt(xe) + bot], [xs, yAt(xs) + bot]];
+  return quadList(q.map(([x, y]) => [Math.min(Math.max(x, 0), width), Math.min(Math.max(y, 0), height)]));
 }
 
 /** Left edges of the written columns: where many item names start. */
@@ -795,9 +841,13 @@ export function buildLayout(tokensIn, width, height) {
   }
 
   // --- attach separate amount fragments to the item on the same row, to the left
+  // A name ending in a lone digit ("envelope 4") has a weak amount: a money-shaped
+  // amount ("1:00") on the same row is a better one (".00 means it is money").
   const pairs = [];
   merged.forEach((line, li) => {
-    if (line.amountRaw !== null) return;
+    const weak = line.amountRaw !== null && !isMoney(line.amountRaw)
+      && cpLen(line.amountRaw) <= 2 && line.amountToken === line.frags[line.frags.length - 1].token;
+    if (line.amountRaw !== null && !weak) return;
     const last = line.frags[line.frags.length - 1].token;
     const first = line.frags[0].token;
     amounts.forEach((a, ai) => {
@@ -806,14 +856,18 @@ export function buildLayout(tokensIn, width, height) {
       // gap can be wide (some books rule the amount column far from the names)
       if (a.token.x0 <= first.x0 + 0.5 * h || gap > 0.7 * width || gap < -1.5 * h) return;
       if (colOf(a.token) !== colOf(first)) return;
+      if (weak && (gap < -0.75 * h || !isMoney(a.amountRaw))) return;
       const dy = geo.rowOffset(last, a.token);
       if (Math.abs(dy) > 0.75 * h) return;
-      pairs.push([Math.max(gap, 0) + 4 * Math.abs(dy), li, ai]);
+      // money-shaped amounts ("7.00", "400") always win over a lone number nearer
+      // the name, which is usually a misread quantity ("(1)" read as "1" or "10")
+      const money = isMoney(a.amountRaw);
+      pairs.push([money ? 0 : 1, Math.max(gap, 0) + 4 * Math.abs(dy), li, ai]);
     });
   });
-  pairs.sort((p, q) => p[0] - q[0] || p[1] - q[1] || p[2] - q[2]);
+  pairs.sort((p, q) => p[0] - q[0] || p[1] - q[1] || p[2] - q[2] || p[3] - q[3]);
   const takenLines = new Set(), takenAmounts = new Set();
-  for (const [, li, ai] of pairs) {
+  for (const [, , li, ai] of pairs) {
     if (takenLines.has(li) || takenAmounts.has(ai)) continue;
     takenLines.add(li);
     takenAmounts.add(ai);
@@ -822,6 +876,23 @@ export function buildLayout(tokensIn, width, height) {
     line.amountRaw = a.amountRaw; line.dash = a.dashBeforeAmount; line.amountToken = a.token;
     if (a.qty !== null && line.qty === null) line.qty = a.qty;
   }
+
+  // --- a lone short number left between a name and its amount is the quantity
+  amounts.forEach((a, ai) => {
+    if (takenAmounts.has(ai) || isMoney(a.amountRaw) || cpLen(pyStrip(a.amountRaw || "")) > 2) return;
+    for (const line of merged) {
+      const at = line.amountToken, last = line.frags[line.frags.length - 1].token;
+      if (at === null || at === last || a.token === at) continue;
+      if (!(last.x1 - 0.5 * h < a.token.cx && a.token.cx < at.x0 + 0.5 * h)) continue;
+      if (Math.abs(geo.rowOffset(last, a.token)) > 0.75 * h || Math.abs(geo.rowOffset(at, a.token)) > 0.75 * h) continue;
+      takenAmounts.add(ai);
+      const digits = [...(a.amountRaw || "")].filter((c) => ND.test(c)).join("");   // Python \D
+      if (line.qty === null && digits && pyInt(digits) > 0 && pyInt(digits) <= 20) {
+        line.qty = digits === "10" ? 1 : pyInt(digits);   // "(1)" is often read as "10"
+      }
+      break;
+    }
+  });
 
   // --- attach stray quantity fragments "(1)" sitting between a name and its amount
   for (const q of qtys) {
@@ -847,18 +918,36 @@ export function buildLayout(tokensIn, width, height) {
   for (const line of merged) {
     const toks = line.frags.map((f) => f.token);
     const amountTok = line.amountToken !== null && !toks.some((t) => tokenEq(t, line.amountToken)) ? line.amountToken : null;
-    const name = pyStrip(line.item.replace(WS_RUNS, " "));
+    let name = pyStrip(line.item.replace(WS_RUNS, " "));
+    let lookFrom = null;
+    if (line.amountRaw === null) {
+      const m = SQUIGGLE_TAIL.exec(name);
+      if (m && cpLen(name) - cpLen(m[0]) >= 3) {
+        name = pyStrip(name.slice(0, m.index));
+        const last = toks[toks.length - 1];
+        lookFrom = last.x0 + (last.x1 - last.x0) * (1 - cpLen(m[1]) / Math.max(1, cpLen(last.text)));
+      }
+    }
     let special = null;
     const low = name.toLowerCase().replace(/[^a-z ]/g, "");
     for (const [key, tag] of SPECIAL_LINES) {
       if (low.includes(key) || (key === "cash at hand" && low.startsWith("cash at"))) special = tag;
     }
-    lines.push(new Line(name, line.qty, line.amountRaw, line.dash, toks, amountTok, { special }));
+    const ln = new Line(name, line.qty, line.amountRaw, line.dash, toks, amountTok, { special });
+    if (ln.amountRaw !== null) ln.amountQuad = amountQuad(ln);
+    else if (!special) ln.lookQuad = lookQuad(ln, lookFrom, geo, edges, width, height);
+    lines.push(ln);
   }
 
   amounts.forEach((a, ai) => {
     if (takenAmounts.has(ai)) return;
-    lines.push(new Line("", a.qty, a.amountRaw, a.dashBeforeAmount, [a.token], null, { orphan: true }));
+    if (!isMoney(a.amountRaw) && cpLen(pyStrip(a.amountRaw || "")) <= 2) {
+      ignored.push(a.token);     // a lone "7" with no name and no .00 is not money
+      return;
+    }
+    const ln = new Line("", a.qty, a.amountRaw, a.dashBeforeAmount, [a.token], null, { orphan: true });
+    ln.amountQuad = amountQuad(ln);
+    lines.push(ln);
   });
 
   assignColumns(lines, geo, width);
@@ -872,13 +961,40 @@ export const MAX_UNIT_PRICE = 60;    // a single item above this is unusual for 
 
 const candEq = (a, b) => a.value === b.value && a.prior === b.prior && a.reason === b.reason;
 
+const CLEAN_SECOND = /^[0-9]{1,6}\.00$/;
+// A differing second reading counts (flags the line) only if it is one of the ways the first
+// reading can be read (a 1 that may be a 7) and fairly sure, or a clean "12.00" and very sure.
+// Anything else ("73", "601.10") is the amount reader being unsure, and is ignored.
+const DIFFER_MIN = 0.50, DIFFER_SURE = 0.90;
+const STRICT_MONEY = /^[0-9]{1,4}(\.00|00)$/;
+// confidences are the reader's least sure character: the whole amount is only as sure as that
+const AGREE_MIN = 0.90, LEAD_MIN = 0.90, LEAD_PRIOR = 0.2, LOOK_MIN = 0.70;
+const moneyShaped = (text) => /^-?\p{Nd}{1,4}(?:\.\p{Nd}{2}|00)$/u.test(text);
+
+function secondValue(second) {
+  if (!second?.length) return [null, 0];
+  return [parseAmount(second[0]).best?.value ?? null, second[1]];
+}
+
 /** Pick the amount for one line: [amount, alternatives, status, reasons, confidence]. */
-export function choose(line, book) {
+export function choose(line, book, second = null) {
+  let [sval, sconf] = secondValue(second);
+  if (!line.amountRaw && sval && moneyShaped(second[0]) && sconf >= LOOK_MIN) {
+    return [sval, [{ amount: sval, reason: "found by looking again at the line" }], "check",
+      ["amount found by looking again: please confirm"], pyRoundN(sconf, 2)];
+  }
   if (!line.amountRaw) return [null, [], "check", ["no amount found on this line"], 0.0];
   const reading = parseAmount(line.amountRaw);
   let cands = [...reading.candidates];
   const reasons = [...reading.notes];
-  if (!cands.length) return [null, [], "check", [`could not read the amount '${line.amountRaw}'`], 0.0];
+  if (!cands.length) {
+    const reason = `could not read the amount '${line.amountRaw}'`;
+    if (sval && sconf >= LOOK_MIN) {
+      return [sval, [{ amount: sval, reason: "second reading" }], "check",
+        [reason, "second reading: please confirm"], pyRoundN(sconf, 2)];
+    }
+    return [null, [], "check", [reason], 0.0];
+  }
 
   // "- 200", "- 10": a dash before a number without decimals means whole cedis
   const dashWhole = line.dashBeforeAmount && !reading.cleaned.includes(".");
@@ -904,6 +1020,23 @@ export function choose(line, book) {
     scored.push([s, c]);
   }
   scored.sort((a, b) => b[0] - a[0]);
+  const firstValue = scored[0][1].value;
+  if (sval !== null && sval !== firstValue) {
+    const known = scored.some(([, c]) => c.value === sval);
+    if (!(known ? sconf >= DIFFER_MIN : sconf >= DIFFER_SURE && STRICT_MONEY.test(second[0]))) sval = null;
+  }
+  const differ = sval !== null && sval !== firstValue;
+  if (differ) {
+    let known = scored.find(([, c]) => c.value === sval);
+    if (!known) {
+      known = [0, { value: sval, prior: 0.0, reason: "second reading" }];
+      scored.push(known);
+    }
+    if (sconf >= LEAD_MIN && known[1].prior >= LEAD_PRIOR) {
+      scored.splice(scored.indexOf(known), 1);
+      scored.unshift([scored[0][0] * 1.01 + 1e-6, known[1]]);
+    }
+  }
   if (expected !== null && !scored.some(([, c]) => c.value === expected)) {
     // ...but never replaces what is written: it is only offered as a choice
     scored.push([0.0, { value: expected, prior: 0.0, reason: "usual price for this item" }]);
@@ -913,16 +1046,21 @@ export function choose(line, book) {
   let confidence = bestS ? bestS / (bestS + secondS) : 0.0;
   confidence *= Math.min(1.0, line.ocrScore + 0.1);
 
+  // Agreeing clears doubts only when both readers saw the decimal point and the second saw a
+  // clean "N.00". "4100" read twice is still 41.00 or 4.00 (a raised dot looks like a 1 to both),
+  // and a reader trained on confirmed values may write ".00" it did not see.
+  const agree = sval !== null && sval === best.value && sconf >= AGREE_MIN
+    && CLEAN_SECOND.test(second[0]) && reading.cleaned.includes(".");
   let status = "ok";
-  if (line.ocrScore < 0.75) {
+  if (line.ocrScore < 0.75 && !agree) {
     status = "check";
     reasons.push("handwriting hard to read");
   }
-  if (reading.unusual && !dashWhole && expected !== best.value) {
+  if (reading.unusual && !dashWhole && expected !== best.value && !agree) {
     status = "check";
     reasons.push("amount not written like 7.00 or 700");
   }
-  if (secondS > 0.45 * bestS && expected !== best.value) {
+  if (secondS > 0.45 * bestS && expected !== best.value && !agree) {
     status = "check";
     reasons.push("could be read more than one way");
   }
@@ -930,7 +1068,11 @@ export function choose(line, book) {
     status = "check";
     reasons.push(`usually ${expected}.00 for this item`);
   }
-  if (best.prior < 0.5 && expected !== best.value) status = "check";
+  if (best.prior < 0.5 && expected !== best.value && !agree) status = "check";
+  if (differ) {
+    status = "check";
+    reasons.push(`two readings differ: ${firstValue}.00 or ${sval}.00`);
+  }
   if (status === "ok" && best.reason !== "read as written" && expected !== best.value) reasons.push(best.reason);
 
   // choices shown to the user: best reading first, then the usual price (if it
@@ -939,8 +1081,23 @@ export function choose(line, book) {
   if (expected !== null && expected !== best.value) ordered.push(scored.find(([, c]) => c.value === expected)[1]);
   const head = [...ordered];
   for (const [, c] of scored.slice(1)) if (!head.some((o) => candEq(o, c))) ordered.push(c);
+  if (sval !== null && !ordered.slice(0, 4).some((c) => c.value === sval)) {
+    // the readers differ: the other reading is always one of the choices
+    const i = ordered.findIndex((c) => c.value === sval);
+    const [other] = ordered.splice(i, 1);
+    ordered.splice(Math.min(ordered.length, expected !== null && expected !== best.value ? 2 : 1), 0, other);
+  }
   const alts = ordered.slice(0, 4).map((c) => ({ amount: c.value, reason: c.reason }));
   return [best.value, alts, status, reasons, pyRoundN(confidence, 2)];
+}
+
+function spotLines(lines) {
+  return lines.filter((l) => l.amountQuad || l.lookQuad);
+}
+
+// Readings are paired in layout order, before sorting by column and row.
+export function readingSpots(tokens, width, height) {
+  return spotLines(buildLayout(tokens, width, height).lines).map((l) => l.amountQuad || l.lookQuad);
 }
 
 /**
@@ -948,10 +1105,16 @@ export function choose(line, book) {
  * tokens: [{text, score, quad: [[x, y] x4]}]; takenAt: Date or null; book: PriceBook (or its JSON) or null.
  * Returns the same object as Python's analyse(...).to_dict().
  */
-export function analyse(tokens, width, height, { takenAt = null, book = null } = {}) {
+export function analyse(tokens, width, height, { takenAt = null, book = null, second = null } = {}) {
   if (book != null && !(book instanceof PriceBook)) book = PriceBook.fromJSON(book);
   const layout = buildLayout(tokens, width, height);
   const lines = [...layout.lines];
+
+  const seconds = new Map();
+  if (second != null) {
+    const spots = spotLines(lines);
+    if (spots.length === second.length) spots.forEach((l, i) => seconds.set(l, second[i]));
+  }
 
   // Pass 1: lines written cleanly ("12.00", good OCR) teach us this page's prices.
   const pageBook = new PriceBook();
@@ -969,15 +1132,16 @@ export function analyse(tokens, width, height, { takenAt = null, book = null } =
   const specials = [];
   const sortedLines = [...lines].sort((a, b) => a.column - b.column || a.row - b.row);
   for (const l of sortedLines) {
-    let [amount, alts, status, reasons, conf] = choose(l, pageBook);
+    let [amount, alts, status, reasons, conf] = choose(l, pageBook, seconds.get(l));
     if (l.orphan) {
       status = "check";
       reasons = ["amount with no item name next to it", ...reasons];
     }
     const e = {
-      id: `c${l.column}r${l.row}`, column: l.column, row: l.row, item: l.item || "?", qty: l.qty,
+      id: `c${l.column}r${l.row}`, column: l.column, row: l.row, item: l.item || "?", qty: l.qty || 1,   // no quantity written = one sold
       raw_amount: l.amountRaw, amount, alternatives: alts, status,
       reasons, confidence: conf, bbox: l.bbox, special: l.special,
+      spot: l.amountQuad || l.lookQuad || null,   // where the amount is (or should be); used for training exports
     };
     (l.special ? specials : entries).push(e);
   }

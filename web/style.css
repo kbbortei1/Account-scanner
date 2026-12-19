@@ -69,6 +69,9 @@ h1 { font:700 clamp(27px,7.9vw,36px)/1.1 Georgia,serif; letter-spacing:-.035em }
 .empty { padding:16px 0; line-height:1.65 }
 .empty strong { display:block; color:var(--ink) }
 .foot { display:flex; gap:10px; margin-top:32px; max-width:36ch }
+.teach { display:grid; gap:10px; padding-top:12px }
+.teach p { margin:0; max-width:40ch; font-size:15px }
+#modelNote .btn.link { display:inline; min-height:0; padding:0; font:inherit }
 .lead { font-size:18px; margin-bottom:20px }
 .ticks li,.checks li,.steps li { border-bottom:var(--rule); padding:12px 0 12px 34px; position:relative }
 .ticks svg,.steps li:before,.checks li:before { position:absolute; left:0; color:var(--red) }

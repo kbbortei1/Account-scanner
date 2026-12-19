@@ -49,6 +49,7 @@ def main() -> None:
     ap.add_argument("--fresh", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--tokens", type=Path, help="score OCR tokens saved by another engine (e.g. the browser harness) instead of running OCR")
+    ap.add_argument("--amount-model", type=Path, help="also read every amount with this amount reader (.onnx) and vote")
     a = ap.parse_args()
 
     if a.tokens:
@@ -56,7 +57,15 @@ def main() -> None:
         toks, w, h = [Token.from_dict(t) for t in d["tokens"]], d["w"], d["h"]
     else:
         toks, w, h = tokens_for(a.photo, a.fresh)
-    res = analyse(toks, w, h)
+    second = None
+    if a.amount_model:
+        from system_a.amount_reader import AmountReader
+        from system_a.pipeline import reading_spots
+        img = cv2.imread(str(a.photo))
+        s = img.shape[1] / w                     # tokens may come from a resized copy
+        spots = [[[x * s, y * s] for x, y in q] for q in reading_spots(toks, w, h)]
+        second = AmountReader(a.amount_model).read(img, spots)
+    res = analyse(toks, w, h, second=second)
     truth = list(csv.DictReader(a.truth.open(encoding="utf-8")))
 
     preds = list(res.entries)

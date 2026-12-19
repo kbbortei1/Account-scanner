@@ -16,7 +16,9 @@ from .ocr import Token
 
 _QTY_ONLY = re.compile(r"^[\(\[{]?\s*([0-9Iil|]{0,2})\s*[\)\]}lI|]?\s*-?$")
 _QTY_IN_TEXT = re.compile(r"[\(\[{]\s*([0-9Iil|SsOoDd]{1,2})\s*(?:[\)\]}lI|1-]|$)")
-_QTY_AMOUNT_GLUED = re.compile(r"^[\(\[{]([0-9])\)?([0-9]{1,4}[.:\-·,][0-9OoUuWw]{1,2}.*)$")
+# "(13.00" = "(1) 3.00"; also "(.1300" = "(1) 300": a number ending in 00 is money even
+# when the dot was not seen
+_QTY_AMOUNT_GLUED = re.compile(r"^[\(\[{][.,:]?([0-9])\)?([0-9]{1,4}(?:[.:\-·,][0-9OoUuWw]{1,2}.*|00))$")
 _SPECIAL_LINES = {"cash at hand": "cash_at_hand", "total": "total", "balance": "balance"}
 
 
@@ -70,10 +72,14 @@ def split_across_columns(tok: Token) -> list[Token]:
     return [tok]
 
 
+def _ascii(text: str) -> str:
+    """Full-width brackets made normal, other non-ASCII marks ("·") made "?"; same length."""
+    return "".join(c if ord(c) < 128 else "?" for c in text.replace("（", "(").replace("）", ")"))
+
+
 def parse_fragment(tok: Token) -> Fragment:
     """Split one OCR fragment into item words, quantity and amount."""
-    text = tok.text.replace("（", "(").replace("）", ")").strip()
-    text = "".join(c if ord(c) < 128 else "?" for c in text)
+    text = _ascii(tok.text.replace("（", "(").replace("）", ")").strip())
     frag = Fragment(tok)
     words = text.split()
 
@@ -138,6 +144,8 @@ class Line:
     row: int = 0
     special: str | None = None   # e.g. "cash_at_hand"
     orphan: bool = False          # amount with no item name next to it
+    amount_quad: list | None = None   # where the amount is in the photo (for a second reading)
+    look_quad: list | None = None     # no amount found: where it should be, to look again
 
     @property
     def bbox(self) -> list[int]:
@@ -272,9 +280,13 @@ def build_layout(tokens: list[Token], width: int, height: int) -> PageLayout:
         merged.append(line)
 
     # --- attach separate amount fragments to the item on the same row, to the left
+    # A name ending in a lone digit ("envelope 4") has a weak amount: a money-shaped
+    # amount ("1:00") on the same row is a better one (".00 means it is money").
     pairs = []
     for li, line in enumerate(merged):
-        if line["amount_raw"] is not None:
+        weak = line["amount_raw"] is not None and not _MONEY_RAW.search(line["amount_raw"]) \
+            and len(line["amount_raw"]) <= 2 and line["amount_token"] is line["frags"][-1].token
+        if line["amount_raw"] is not None and not weak:
             continue
         last = line["frags"][-1].token
         first = line["frags"][0].token
@@ -286,12 +298,17 @@ def build_layout(tokens: list[Token], width: int, height: int) -> PageLayout:
                 continue
             if col_of(a.token) != col_of(first):
                 continue
+            if weak and (gap < -0.75 * h or not _MONEY_RAW.search(a.amount_raw or "")):
+                continue
             dy = geo.row_offset(last, a.token)
             if abs(dy) > 0.75 * h:
                 continue
-            pairs.append((max(gap, 0) + 4 * abs(dy), li, ai))
+            # money-shaped amounts ("7.00", "400") always win over a lone number nearer
+            # the name, which is usually a misread quantity ("(1)" read as "1" or "10")
+            money = bool(_MONEY_RAW.search(a.amount_raw or ""))
+            pairs.append((0 if money else 1, max(gap, 0) + 4 * abs(dy), li, ai))
     taken_lines, taken_amounts = set(), set()
-    for _, li, ai in sorted(pairs):
+    for _, _, li, ai in sorted(pairs):
         if li in taken_lines or ai in taken_amounts:
             continue
         taken_lines.add(li)
@@ -301,6 +318,24 @@ def build_layout(tokens: list[Token], width: int, height: int) -> PageLayout:
         line["amount_raw"], line["dash"], line["amount_token"] = a.amount_raw, a.dash_before_amount, a.token
         if a.qty is not None and line["qty"] is None:
             line["qty"] = a.qty
+
+    # --- a lone short number left between a name and its amount is the quantity
+    for ai, a in enumerate(amounts):
+        if ai in taken_amounts or _MONEY_RAW.search(a.amount_raw or "") or len((a.amount_raw or "").strip()) > 2:
+            continue
+        for line in merged:
+            at, last = line["amount_token"], line["frags"][-1].token
+            if at is None or at is last or a.token is at:
+                continue
+            if not (last.x1 - 0.5 * h < a.token.cx < at.x0 + 0.5 * h):
+                continue
+            if abs(geo.row_offset(last, a.token)) > 0.75 * h or abs(geo.row_offset(at, a.token)) > 0.75 * h:
+                continue
+            taken_amounts.add(ai)
+            digits = re.sub(r"\D", "", a.amount_raw or "")
+            if line["qty"] is None and digits and 0 < int(digits) <= 20:
+                line["qty"] = 1 if digits == "10" else int(digits)   # "(1)" is often read as "10"
+            break
 
     # --- attach stray quantity fragments "(1)" sitting between a name and its amount
     for q in qtys:
@@ -328,20 +363,85 @@ def build_layout(tokens: list[Token], width: int, height: int) -> PageLayout:
         toks = [f.token for f in line["frags"]]
         amount_tok = line["amount_token"] if line["amount_token"] not in toks else None
         name = re.sub(r"\s+", " ", line["item"]).strip()
+        look_from = None
+        if line["amount_raw"] is None:
+            # a short squiggle after the name ("super glue uw") is often the money ("4.00")
+            m = _SQUIGGLE_TAIL.search(name)
+            if m and len(name) - len(m.group(0)) >= 3:
+                name = name[: m.start()].strip()
+                last = line["frags"][-1].token
+                look_from = last.x0 + (last.x1 - last.x0) * (1 - len(m.group(0).strip()) / max(1, len(last.text)))
         special = None
         low = re.sub(r"[^a-z ]", "", name.lower())
         for key, tag in _SPECIAL_LINES.items():
             if key in low or (key == "cash at hand" and low.startswith("cash at")):
                 special = tag
-        lines.append(Line(name, line["qty"], line["amount_raw"], line["dash"], toks, amount_tok, special=special))
+        ln = Line(name, line["qty"], line["amount_raw"], line["dash"], toks, amount_tok, special=special)
+        if ln.amount_raw is not None:
+            ln.amount_quad = _amount_quad(ln)
+        elif not special:
+            ln.look_quad = _look_quad(ln, look_from, geo, edges, width, height)
+        lines.append(ln)
 
     for ai, a in enumerate(amounts):
         if ai in taken_amounts:
             continue
-        lines.append(Line("", a.qty, a.amount_raw, a.dash_before_amount, [a.token], None, orphan=True))
+        if not _MONEY_RAW.search(a.amount_raw or "") and len((a.amount_raw or "").strip()) <= 2:
+            ignored.append(a.token)     # a lone "7" with no name and no .00 is not money
+            continue
+        ln = Line("", a.qty, a.amount_raw, a.dash_before_amount, [a.token], None, orphan=True)
+        ln.amount_quad = _amount_quad(ln)
+        lines.append(ln)
 
     _assign_columns(lines, geo, width)
     return PageLayout(lines, date_texts, ignored, math.degrees(geo.global_angle))
+
+
+_MONEY_RAW = re.compile(r"(?:[.:\-·,]\s*[0-9OoUuWw]{1,2}|00|[0-9][wWmn])\s*$")
+_SQUIGGLE_TAIL = re.compile(r"\s([uUwWmMnNoO0]{1,3})$")
+
+
+def _quad_list(q) -> list[list[float]]:
+    return [[round(float(x), 1), round(float(y), 1)] for x, y in q]
+
+
+def _amount_quad(line: Line):
+    """The part of the photo holding the line's amount (the whole token, or the
+    amount's share of a token that also holds the name)."""
+    raw = line.amount_raw
+    if raw is None:
+        return None
+    t = line.amount_token
+    if t is not None and _ascii(t.text).strip().lstrip("-?") == raw:
+        return _quad_list(t.quad)
+    for tok in ([t] if t is not None else []) + line.tokens[::-1]:
+        i = _ascii(tok.text).rfind(raw)       # the parser saw "7·00" as "7?00"
+        if i >= 0:
+            # one character of margin each side: handwriting is not evenly spaced,
+            # and a cut-off first digit ("10.00" seen as "0.00") is worse than a stray mark
+            return _quad_list(_sub_token(tok, max(0, i - 1), min(len(tok.text), i + len(raw) + 1), raw).quad)
+    return None
+
+
+def _look_quad(line: Line, look_from, geo: "_Geometry", edges: list[float], width: int, height: int):
+    """Where the amount of a line should be: right after the name, along the row,
+    up to the next column. None when there is no room."""
+    h = geo.h
+    last = max(line.tokens, key=lambda t: t.x1)
+    xs = look_from if look_from is not None else last.x1 + 0.1 * h
+    right = width
+    for e in edges:
+        if e > last.x0 + 2 * h:
+            right = e - 0.1 * h
+            break
+    xe = min(xs + 7 * h, right, width)
+    if xe - xs < 2 * h:
+        return None
+    ang = geo.angle_at(last.cx, last.cy)
+    y_at = lambda x: last.cy + math.tan(ang) * (x - last.cx)
+    top, bot = 0.8 * h, 0.7 * h
+    q = [[xs, y_at(xs) - top], [xe, y_at(xe) - top], [xe, y_at(xe) + bot], [xs, y_at(xs) + bot]]
+    return _quad_list([[min(max(x, 0), width), min(max(y, 0), height)] for x, y in q])
 
 
 def _column_edges(xs: list[float], width: int) -> list[float]:

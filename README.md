@@ -21,8 +21,9 @@ It is built for real shop books: messy handwriting, missing decimal points (`480
    - `w`/`uu` read as `00`;
    - a dash before a number means whole cedis (`- 200`);
    - easily confused digits (1↔7, 5↔6, 3↔8, 4↔9: the "B or 13?" problem).
-5. **Use context.** A price book learned from your saved pages breaks ties ("Bigoo Cola (1) is always 4.00") and flags disagreements. It never overrides what is written.
-6. **Check and save.** A "To check" list shows each doubtful line with its photo crop. You tap the right value, the total updates, and the day can be downloaded as CSV.
+5. **Read the money twice.** A small amount reader of our own (trained only on handwritten amounts) reads every amount again, and the spot where a missing amount should be. Two readings that agree settle small doubts; two that differ are shown to you with both values. Money is recognised by its `.00`: a `7.00` on the line wins over a stray `1` (usually a misread `(1)`), and no quantity written means one sold.
+6. **Use context.** A price book learned from your saved pages breaks ties ("Bigoo Cola (1) is always 4.00") and flags disagreements. It never overrides what is written.
+7. **Check and save.** A "To check" list shows each doubtful line with its photo crop. You tap the right value, the total updates, and the day can be downloaded as CSV.
 
 ## Two ways to use it
 
@@ -53,11 +54,33 @@ A page with a QR code opens on the computer. Scan it with the phone, which must 
 
 Keep your book photos out of the repository.
 
+## Teach it your handwriting (optional, private)
+
+The public app's amount reader is trained only on generated handwriting (fonts and MNIST digits), so it holds nothing from anyone's book. You can train a personal one on your own pages:
+
+1. In the app, save a few pages (check the flagged lines first), then tap **Export training data**. You get a `.json` file of your saved amounts as small pictures with their confirmed values.
+2. On a computer with this repo:
+
+   ```bash
+   pip install -r requirements-dev.txt torch
+   python scripts/fetch_training_assets.py                       # fonts and digits for generated amounts
+   python -m training.synth data/training/synth.npz 100000         # generated amounts
+   python scripts/import_training_export.py export.json data/training/real/mine
+   python -m training.train --data data/training/synth.npz --out data/training/runs/mine \
+          --init training/amount-1.pt --finetune-real data/training/real/mine
+   python -m training.export_onnx data/training/runs/mine/best.pt data/models/amount_personal.onnx
+   ```
+
+3. In the app, tap **Load my own reader** and pick `amount_personal.onnx`. The laptop version uses `data/models/amount_personal.onnx` automatically.
+
+Everything under `data/` stays out of git. Your personal reader is kept in your phone's storage and is never uploaded.
+
 ## Project layout
 
 - `web/`: the phone app published to GitHub Pages. `ocr.js` runs PP‑OCR in the browser with onnxruntime‑web (WebGPU when available, otherwise WASM); `engine.js` turns the text into book lines and amounts (a line‑for‑line port of the Python rules, checked by `web/test/parity.mjs`).
 - `system_a/`: the Python version (laptop server, OCR, rules) and the reference for accuracy tests.
-- `scripts/`: accuracy evaluation and the model‑trimming tool.
+- `scripts/`: accuracy evaluation, the model‑trimming tool, amount crops and training-export import.
+- `training/`: the amount reader (a small CRNN read with CTC), the generator of handwritten amounts, and training/export to ONNX.
 
 ## Measuring accuracy
 

@@ -7,7 +7,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { analyse } from "../engine.js";
+import { analyse, readingSpots } from "../engine.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const dumpPath = process.argv[2];
@@ -44,8 +44,9 @@ for (const c of cases) {
     ? JSON.parse(readFileSync(join(ROOT, "data", "cache", c.file), "utf-8")).tokens
     : c.tokens;
   const takenAt = c.taken_at ? new Date(c.taken_at) : null;   // naive ISO time = local time
-  const got = analyse(tokens, c.w, c.h, { takenAt, book: c.book });
+  const got = analyse(tokens, c.w, c.h, { takenAt, book: c.book, second: c.second });
   const d = diff(c.result, JSON.parse(JSON.stringify(got)));
+  diff(c.spots, readingSpots(tokens, c.w, c.h), "spots", d);
   if (d.length) {
     failed++;
     console.log(`MISMATCH ${c.name}: ${d.length} difference(s)`);

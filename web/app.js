@@ -1,8 +1,8 @@
 // Account Scanner, hosted version: everything runs on the phone.
 // The photo is read in the browser (ocr.js + engine.js); saved days and the price
 // book live in this browser's storage. Nothing is uploaded anywhere.
-import { createOCR } from "./ocr.js";
-import { analyse, PriceBook } from "./engine.js";
+import { createOCR, cropAmount, pixelsOf } from "./ocr.js";
+import { analyse, readingSpots, PriceBook } from "./engine.js";
 import { wholeAmount, dayCSV } from "./format.js";
 
 const $ = (s) => document.querySelector(s);
@@ -287,12 +287,109 @@ $("#usePhotoBtn").addEventListener("click", () => {
 let ocrPromise = null;
 function warmUp(progress) {
   if (!ocrPromise) {
-    ocrPromise = createOCR({ base: "./", onProgress: (stage, p) => { warmUp.last = [stage, p]; warmUp.listener?.(stage, p); } })
-      .catch((e) => { ocrPromise = null; throw e; });
+    const p = personalModel()
+      .then((amountModel) => createOCR({ base: "./", amountModel, onProgress: (stage, p) => { warmUp.last = [stage, p]; warmUp.listener?.(stage, p); } }))
+      .catch((e) => { if (ocrPromise === p) ocrPromise = null; throw e; });   // a later start is not undone
+    ocrPromise = p;
   }
   if (progress) { warmUp.listener = progress; if (warmUp.last) progress(...warmUp.last); }
   return ocrPromise;
 }
+
+// ---- Teach it your handwriting: export saved lines, load a reader trained on them.
+// The personal reader is kept in this phone's storage only (never uploaded).
+const PERSONAL = { cache: "acct-personal-reader", key: "personal-amount.onnx" };
+async function personalModel() {
+  try {
+    const r = await (await caches.open(PERSONAL.cache)).match(PERSONAL.key);
+    return r ? await r.arrayBuffer() : null;
+  } catch { return null; }
+}
+async function showModelNote() {
+  let m = store.get("personalModel");
+  if (m && !(await personalModel())) { store.del("personalModel"); m = null; }   // the phone cleared its storage
+  const note = $("#modelNote");
+  note.hidden = !m;
+  if (m) note.innerHTML = `Using your own reader (${esc(m.name)}, loaded ${esc(new Date(m.at).toLocaleDateString("en-GB"))}). <button class="btn link" id="modelRemove">Remove</button>`;
+}
+$("#modelInput").addEventListener("change", async (ev) => {
+  const f = ev.target.files?.[0]; ev.target.value = "";
+  if (!f) return;
+  try {
+    if (f.size > 20e6 || !/\.onnx$/i.test(f.name)) throw new Error("That is not a reader file (.onnx).");
+    toast("Checking the reader…", 60000);
+    const bytes = await f.arrayBuffer();
+    const ocr = await warmUp();
+    await ocr.setAmountModel(bytes);        // throws (and keeps the old reader) if it is not an amount reader
+    await (await caches.open(PERSONAL.cache)).put(PERSONAL.key, new Response(bytes));
+    store.set("personalModel", { name: f.name, at: Date.now() });
+    await showModelNote();
+    toast("Your reader is loaded. It is used from the next page.", 3000);
+  } catch (e) { toast(e.message || "Could not load that file.", 4000); }
+});
+$("#modelNote").addEventListener("click", async (ev) => {
+  if (ev.target.id !== "modelRemove") return;
+  try { await caches.delete(PERSONAL.cache); } catch {}
+  store.del("personalModel");
+  if (ocrPromise) { try { await (await ocrPromise).setAmountModel(null); } catch {} }
+  await showModelNote();
+  toast("Back to the general reader.");
+});
+showModelNote();
+
+const EXPORT_MAX = 3000;
+const LOCAL = ["localhost", "127.0.0.1"].includes(location.hostname);   // developer test hooks only run here
+const blobToDataURL = (b) => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => no(r.error); r.readAsDataURL(b); });
+$("#exportBtn").addEventListener("click", async () => {
+  const btn = $("#exportBtn");
+  if (btn.disabled) return;
+  btn.disabled = true;
+  const label = btn.textContent;
+  try {
+    // newest saved pages first, at most EXPORT_MAX amounts (keeps the file and the phone's memory small)
+    const scans = (await allScans()).filter((s) => s.confirmed).sort((a, b) => (a.id < b.id ? 1 : -1));
+    const crops = [];
+    let done = 0, skipped = 0;
+    for (const s of scans) {
+      done++;
+      if (crops.length >= EXPORT_MAX) break;
+      // lines the owner saved as right (checked by eye or corrected by hand), where the
+      // amount was actually seen: a guessed spot for a missing amount may show empty paper
+      const lines = s.result.entries.filter((e) => e.spot && e.raw_amount != null && e.amount != null
+        && (e.status === "ok" || e.status === "corrected"));
+      if (!lines.length) continue;
+      let px;
+      try {
+        const blob = await getPage(s.id);
+        if (!blob) { skipped++; continue; }
+        btn.textContent = `Preparing… page ${done} of ${scans.length}`;
+        const pic = await decode(blob);
+        px = pixelsOf(pic);
+        pic.close?.();
+      } catch (e) { console.warn("page skipped", s.id, e); skipped++; continue; }
+      for (const e of lines.slice(0, EXPORT_MAX - crops.length)) {
+        const im = cropAmount(px, e.spot, 64);
+        const c = canvasOf(im.width, im.height);
+        c.getContext("2d").putImageData(im, 0, 0);
+        const png = await (c.convertToBlob ? c.convertToBlob({ type: "image/png" }) : new Promise((ok) => c.toBlob(ok, "image/png")));
+        if (!png) continue;
+        crops.push({ image: await blobToDataURL(png), value: e.amount, read_as: e.raw_amount || "", item: e.item, date: s.result.date?.value || "" });
+      }
+    }
+    if (!crops.length) { toast("Nothing to export yet: save a few pages first.", 3500); return; }
+    const file = new Blob([JSON.stringify({ kind: "account-scanner-training", version: 1, made: new Date().toISOString(), crops })], { type: "application/json" });
+    const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(file), download: `account-scanner-training-${new Date().toISOString().slice(0, 10)}.json` });
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    toast(`Exported ${crops.length} amounts from your saved pages.${skipped ? ` ${skipped} page(s) could not be opened.` : ""}`, 3500);
+  } catch (e) {
+    console.error(e);
+    toast("Could not export: " + (e.message || e), 4000);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+});
 
 const STAGES = ["loading", "detect", "read", "totals"];
 function setStage(stage) {
@@ -328,7 +425,14 @@ async function readPhoto(file, q, page) {
     const res = await ocr.read(page, (stage, p) => { setStage(stage); bump(0.2 + p * 0.75); });
     setStage("totals");
     const takenAt = file.lastModified ? new Date(file.lastModified) : new Date();
-    const result = analyse(res.tokens, res.width, res.height, { takenAt, book: priceBook() });
+    // second opinion on every amount (and on lines where none was found) from our own amount reader
+    let second = null;
+    if (ocr.hasAmountReader) {
+      try { second = await ocr.readAmounts(page, readingSpots(res.tokens, res.width, res.height)); }
+      catch (e) { console.warn("amount reader failed; using the first reading only", e); }
+    }
+    const result = analyse(res.tokens, res.width, res.height, { takenAt, book: priceBook(), second });
+    if (LOCAL) window.__lastRead = { tokens: res.tokens, width: res.width, height: res.height, second };   // for the test hook
     result.warnings = [...qualityWarnings(q), ...result.warnings];
     result.stats.ocr_seconds = Math.round((performance.now() - t0) / 100) / 10;
     result.stats.backend = ocr.backend;
@@ -461,7 +565,7 @@ function renderCheck() {
     return `<div class="card ${i === 0 ? "current" : ""}" id="card-${esc(e.id)}">
       <div class="meta"><span>Column ${e.column} · line ${e.row}</span><span>${i + 1} of ${list.length}</span></div>
       ${e.bbox ? `<img class="crop" data-crop="${esc(e.id)}" alt="Photo of this line">` : ""}
-      <div class="name">${esc(e.item)}${e.qty ? ` <span class="muted">×${e.qty}</span>` : ""}</div>
+      <div class="name">${esc(e.item)}${e.qty > 1 ? ` <span class="muted">×${e.qty}</span>` : ""}</div>
       <div class="why">${esc(e.reasons.join(" · ") || "please check")}${e.raw_amount ? ` <span class="muted">(read “${esc(e.raw_amount)}”)</span>` : ""}</div>
       <div class="chips">${chips}<button data-act="edit" data-id="${esc(e.id)}" aria-label="Type the amount">Edit</button></div>
       <div class="actions"><button class="btn outline" data-act="exclude" data-id="${esc(e.id)}">Not a sale</button>
@@ -478,7 +582,7 @@ function renderAll() {
     const sub = list.filter((e) => e.status !== "excluded").reduce((a, e) => a + (e.amount || 0), 0);
     html += `<div class="col-head"><span>${c === "0" ? "Added by hand" : "Column " + c}</span><span>${amt(sub)}</span></div>`;
     html += list.map((e) => `<button class="line ${e.status}" data-act="edit" data-id="${esc(e.id)}">
-      <span class="n">${e.row}</span><span class="item">${esc(e.item)}</span><span class="q">${e.qty ? "×" + e.qty : ""}</span>
+      <span class="n">${e.row}</span><span class="item">${esc(e.item)}</span><span class="q">${e.qty > 1 ? "×" + e.qty : ""}</span>
       <span class="amt">${amt(e.amount)}</span><span>${e.status === "check" ? '<b class="st-check" aria-label="to check">!</b>' : e.status === "excluded" ? "–" : '<b class="st-ok" aria-label="checked"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"/></svg></b>'}</span></button>`).join("");
   }
   html += `<button class="btn outline" data-act="add">+ Add a missed line</button>`;
@@ -680,14 +784,14 @@ $("#copyTotalBtn").addEventListener("click", async () => {
   // Developer test hook (local only): ?demo=<image url> runs the real flow on that image.
   const params = new URLSearchParams(location.search);
   const demo = params.get("demo");
-  if (demo && ["localhost", "127.0.0.1"].includes(location.hostname)) {
+  if (demo && LOCAL) {
     const blob = await (await fetch(demo)).blob();
     const file = new File([blob], "demo.png", { type: blob.type, lastModified: Date.parse("2026-12-19T09:30:00Z") });
     await reviewPhoto(file);
     await readPhoto(file, pendingQuality, pendingPage);
     document.title = "DONE " + (scan ? scan.result.total : "error");
     if (params.get("post")) {
-      await fetch(params.get("post"), { method: "POST", body: JSON.stringify(scan ? scan.result : { error: $("#errorText").textContent }) });
+      await fetch(params.get("post"), { method: "POST", body: JSON.stringify(scan ? { ...scan.result, debug: window.__lastRead } : { error: $("#errorText").textContent }) });
     }
     return;
   }

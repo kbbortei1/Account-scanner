@@ -120,3 +120,118 @@ def test_date_with_weekday_and_amounts_ruled_far_from_names():
     assert r["date"]["value"] == "2026-12-16" and r["date"]["source"] == "page"
     assert r["total"] == 174
     assert all(e["item"] in names for e in r["entries"])
+
+
+def _read_twice(raw, second=None):
+    from system_a.layout import Line
+    from system_a.pipeline import _choose
+    return _choose(Line("Soap", 1, raw, False, [_tok("Soap")], None), None, second)
+
+
+def test_second_agrees():
+    # "S.00": the S had to be guessed as a 5; a sure, clean "5.00" from the amount reader settles it
+    doubt = "amount not written like 7.00 or 700"
+    assert doubt in _read_twice("S.00", ("5.00", 0.89))[3]
+    amount, _, status, reasons, _ = _read_twice("S.00", ("5.00", 0.90))
+    assert amount == 5 and status == "ok" and doubt not in reasons
+
+
+@pytest.mark.parametrize("second", [("5.", 0.99), ("5.50", 0.99), ("5", 0.99), ("5..00", 0.99)])
+def test_malformed_second_reading_keeps_the_doubt(second):
+    assert _read_twice("S.00", second)[2] == "check"
+
+
+def test_agreeing_when_the_first_reader_saw_no_point_keeps_the_doubt():
+    # "120" may be 12.00 or 120.00: a second "12.00" (maybe a ".00" the reader was trained to add) is not enough
+    assert _read_twice("120", ("12.00", 0.99))[2] == "check"
+
+
+@pytest.mark.parametrize("confidence,order", [(0.89, [1, 7]), (0.90, [7, 1])])
+def test_second_differs(confidence, order):
+    # "1.00" can also be read as 7.00 (a 7 without a long top bar): a sure second reading goes first
+    amount, alts, status, reasons, _ = _read_twice("1.00", ("7.00", confidence))
+    assert amount == order[0] and status == "check"
+    assert [a["amount"] for a in alts][:2] == order
+    assert "two readings differ: 1.00 or 7.00" in reasons
+
+
+def test_second_reading_never_leads_with_a_value_the_first_cannot_be():
+    # 2.00 cannot be read as 4.00: the second reading is offered, never put first
+    amount, alts, status, reasons, _ = _read_twice("2.00", ("4.00", 0.99))
+    assert amount == 2 and status == "check"
+    assert [a["amount"] for a in alts] == [2, 4]
+    assert reasons == ["two readings differ: 2.00 or 4.00"]
+
+
+def test_second_looks_again():
+    assert _read_twice(None, ("7", 1))[0] is None
+    assert _read_twice(None, ("700", 0.69))[0] is None
+    assert _read_twice(None, ("700", 0.70)) == (
+        7, [{"amount": 7, "reason": "found by looking again at the line"}], "check",
+        ["amount found by looking again: please confirm"], 0.70)
+    assert _read_twice("-", ("4.00", 0.875)) == (
+        4, [{"amount": 4, "reason": "second reading"}], "check",
+        ["could not read the amount '-'", "second reading: please confirm"], 0.88)
+
+
+def _page(rows, extra=()):
+    """A made-up page: each row is (name, [(text, x0, x1), ...]) at 100 px steps."""
+    from system_a.pipeline import analyse
+    toks = [_box(t, x0, y0, x1, y1) for t, x0, y0, x1, y1 in extra]
+    for i, (name, parts) in enumerate(rows):
+        y = 300 + i * 100
+        toks.append(_box(name, 230, y, 600, y + 60))
+        for text, x0, x1 in parts:
+            toks.append(_box(text, x0, y, x1, y + 60))
+    for i in range(6):   # other lines, so the page has a normal shape
+        y = 300 + (len(rows) + i) * 100
+        toks += [_box(f"Item{i}", 230, y, 480, y + 60), _box("5.00", 700, y, 850, y + 60)]
+    return analyse(toks, 2000, 3000, taken_at=datetime(2026, 12, 19)).to_dict()
+
+
+def test_money_shaped_amount_beats_a_lone_digit_in_the_name():
+    # "Envelope 4" + "1:00": the 1:00 is the money, the 4 is not
+    r = _page([("Envelope 4", [("1:00", 700, 830)])])
+    e = next(e for e in r["entries"] if e["item"].startswith("Envelope"))
+    assert e["amount"] == 1
+    assert not any(x["item"] == "?" for x in r["entries"])
+
+
+def test_misread_quantity_between_name_and_money_is_the_quantity():
+    # "voltic" "1" "7.00": the 1 is "(1)" misread, the amount is 7.00
+    r = _page([("voltic", [("1", 620, 660), ("7.00", 760, 880)]), ("Sunwatt", [("10", 615, 680), ("400", 760, 880)])])
+    got = {e["item"]: (e["amount"], e["qty"]) for e in r["entries"]}
+    assert got["voltic"] == (7, 1) and got["Sunwatt"] == (4, 1)
+    assert "?" not in got
+
+
+def test_lone_digit_with_no_name_is_not_added_to_the_total():
+    r = _page([("Bread", [("6.00", 700, 830)])], extra=[("8", 1500, 40, 1540, 100)])
+    assert r["total"] == 6 + 6 * 5
+    assert not any(e["item"] == "?" for e in r["entries"])
+
+
+def test_agreeing_without_a_decimal_point_keeps_the_doubt():
+    # "4100" read twice: still 41.00, or 4.00 with the raised dot read as a 1
+    amount, alts, status, _, _ = _read_twice("4100", ("4100", 0.99))
+    assert status == "check" and 4 in [a["amount"] for a in alts]
+
+
+def test_money_far_away_beats_a_quantity_next_to_the_name():
+    # amount column ruled far from the names: "Soap" "2" ... "7.00" is 2 x Soap = 7.00
+    r = _page([("Soap", [("2", 620, 660), ("7.00", 1100, 1240)])])
+    soap = next(e for e in r["entries"] if e["item"] == "Soap")
+    assert (soap["amount"], soap["qty"]) == (7, 2)
+    assert r["total"] == 7 + 6 * 5 and not any(e["item"] == "?" for e in r["entries"])
+
+
+def test_raised_dot_amount_gets_a_second_reading_spot():
+    r = _page([("Soap", [("7·00", 700, 830)]), ("Rice 9·00", [])])
+    spots = {e["item"]: e["spot"] for e in r["entries"]}
+    assert spots["Soap"] is not None and spots["Rice"] is not None
+
+
+@pytest.mark.parametrize("raw,second", [("2.00", ("4.00", 0.85)), ("2.00", ("601.10", 0.99)), ("1.00", ("7.00", 0.45)), ("3.00", ("73", 0.95))])
+def test_unsure_or_implausible_second_reading_is_ignored(raw, second):
+    alone = _read_twice(raw)
+    assert _read_twice(raw, second) == alone

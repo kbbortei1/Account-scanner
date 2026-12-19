@@ -1,6 +1,7 @@
 """Photo -> lines -> chosen amounts -> day total."""
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -9,6 +10,7 @@ from typing import Callable
 import numpy as np
 
 from . import imaging
+from .amount_reader import get_reader
 from .amounts import AmountCandidate, parse_amount
 from .dates import find_date
 from .layout import Line, build_layout
@@ -34,6 +36,7 @@ class Entry:
     confidence: float
     bbox: list[int]
     special: str | None = None
+    spot: list | None = None   # where the amount is (or should be) in the photo; used for training exports
 
     def to_dict(self) -> dict:
         return self.__dict__.copy()
@@ -59,13 +62,51 @@ class ScanResult:
         }
 
 
-def _choose(line: Line, book: PriceBook | None) -> tuple[int | None, list[dict], str, list[str], float]:
+# Second opinion from our own amount reader (system_a/amount_reader.py)
+AGREE_MIN = 0.90        # agreeing readings clear "hard to read" doubts only above this confidence
+# (confidences are the reader's least sure character: the whole amount is only as sure as that)
+LEAD_MIN = 0.90         # when the readers differ, the amount reader's value goes first only above this...
+LEAD_PRIOR = 0.2        # ...and only if the first reading can also be read that way (e.g. a 1 that may be a 7)
+LOOK_MIN = 0.70         # an amount found by looking again is used only above this
+# A differing second reading counts (flags the line) only if it is one of the ways the first
+# reading can be read (a 1 that may be a 7) and fairly sure, or a clean "12.00" and very sure.
+# Anything else ("73", "601.10") is the amount reader being unsure, and is ignored.
+DIFFER_MIN = 0.50
+DIFFER_SURE = 0.90
+_STRICT_MONEY = re.compile(r"[0-9]{1,4}(\.00|00)")
+
+
+_CLEAN_SECOND = re.compile(r"[0-9]{1,6}\.00")
+
+
+def _money_shaped(text: str) -> bool:
+    """'7.00', '700', '12.50': written like money (the .00 or 00 says it is an amount)."""
+    return bool(re.fullmatch(r"-?\d{1,4}(\.\d\d|00)", text))
+
+
+def _second_value(second) -> tuple[int | None, float]:
+    if not second:
+        return None, 0.0
+    text, conf = second
+    r = parse_amount(text)
+    return (r.best.value if r.best else None), conf
+
+
+def _choose(line: Line, book: PriceBook | None, second=None) -> tuple[int | None, list[dict], str, list[str], float]:
+    """Pick the amount of one line. second = (text, confidence) from the amount reader, or None."""
+    sval, sconf = _second_value(second)
     if not line.amount_raw:
+        if sval and second and _money_shaped(second[0]) and sconf >= LOOK_MIN:
+            return sval, [{"amount": sval, "reason": "found by looking again at the line"}], "check", \
+                ["amount found by looking again: please confirm"], round(sconf, 2)
         return None, [], "check", ["no amount found on this line"], 0.0
     reading = parse_amount(line.amount_raw)
     cands: list[AmountCandidate] = list(reading.candidates)
     reasons = list(reading.notes)
     if not cands:
+        if sval and sconf >= LOOK_MIN:
+            return sval, [{"amount": sval, "reason": "second reading"}], "check", \
+                [f"could not read the amount '{line.amount_raw}'", "second reading: please confirm"], round(sconf, 2)
         return None, [], "check", [f"could not read the amount '{line.amount_raw}'"], 0.0
 
     # "- 200", "- 10": a dash before a number without decimals means whole cedis
@@ -92,6 +133,21 @@ def _choose(line: Line, book: PriceBook | None) -> tuple[int | None, list[dict],
             s *= 2.0           # the price book can break a tie between readings...
         scored.append((s, c))
     scored.sort(key=lambda x: -x[0])
+    first_value = scored[0][1].value
+    if sval is not None and sval != first_value:
+        known = next((x for x in scored if x[1].value == sval), None)
+        if not (sconf >= DIFFER_MIN if known else sconf >= DIFFER_SURE and _STRICT_MONEY.fullmatch(second[0])):
+            sval = None
+    if sval is not None and sval != first_value:
+        # the readers differ: the amount reader's value is always offered, and goes
+        # first when it is sure and is one of the ways the first reading can be read
+        known = next((x for x in scored if x[1].value == sval), None)
+        if known is None:
+            known = (0.0, AmountCandidate(sval, 0.0, "second reading"))
+            scored.append(known)
+        if sconf >= LEAD_MIN and known[1].prior >= LEAD_PRIOR:
+            scored.remove(known)
+            scored.insert(0, (scored[0][0] * 1.01 + 1e-6, known[1]))
     if expected is not None and expected not in {c.value for _, c in scored}:
         # ...but never replaces what is written: it is only offered as a choice
         scored.append((0.0, AmountCandidate(expected, 0.0, "usual price for this item")))
@@ -100,21 +156,29 @@ def _choose(line: Line, book: PriceBook | None) -> tuple[int | None, list[dict],
     confidence = best_s / (best_s + second_s) if best_s else 0.0
     confidence *= min(1.0, line.ocr_score + 0.1)
 
+    # Agreeing clears doubts only when both readers saw the decimal point and the second saw a
+    # clean "N.00". "4100" read twice is still 41.00 or 4.00 (a raised dot looks like a 1 to both),
+    # and a reader trained on confirmed values may write ".00" it did not see.
+    agree = (sval is not None and sval == best.value and sconf >= AGREE_MIN
+             and _CLEAN_SECOND.fullmatch(second[0]) is not None and "." in reading.cleaned)
     status = "ok"
-    if line.ocr_score < 0.75:
+    if line.ocr_score < 0.75 and not agree:
         status = "check"
         reasons.append("handwriting hard to read")
-    if reading.unusual and not (line.dash_before_amount and "." not in reading.cleaned) and expected != best.value:
+    if reading.unusual and not (line.dash_before_amount and "." not in reading.cleaned) and expected != best.value and not agree:
         status = "check"
         reasons.append("amount not written like 7.00 or 700")
-    if second_s > 0.45 * best_s and expected != best.value:
+    if second_s > 0.45 * best_s and expected != best.value and not agree:
         status = "check"
         reasons.append("could be read more than one way")
     if expected is not None and best.value != expected:
         status = "check"
         reasons.append(f"usually {expected}.00 for this item")
-    if best.prior < 0.5 and expected != best.value:
+    if best.prior < 0.5 and expected != best.value and not agree:
         status = "check"
+    if sval is not None and sval != first_value:
+        status = "check"
+        reasons.append(f"two readings differ: {first_value}.00 or {sval}.00")
     if status == "ok" and best.reason != "read as written" and expected != best.value:
         reasons.append(best.reason)
 
@@ -124,14 +188,35 @@ def _choose(line: Line, book: PriceBook | None) -> tuple[int | None, list[dict],
     if expected is not None and expected != best.value:
         ordered.append(next(c for _, c in scored if c.value == expected))
     ordered += [c for _, c in scored[1:] if c not in ordered]
+    if sval is not None and sval not in {c.value for c in ordered[:4]}:
+        # the readers differ: the other reading is always one of the choices
+        other = next(c for c in ordered if c.value == sval)
+        ordered.remove(other)
+        ordered.insert(min(len(ordered), 2 if expected is not None and expected != best.value else 1), other)
     alts = [{"amount": c.value, "reason": c.reason} for c in ordered[:4]]
     return best.value, alts, status, reasons, round(confidence, 2)
 
 
+def _spot_lines(lines: list[Line]) -> list[Line]:
+    return [l for l in lines if l.amount_quad or l.look_quad]
+
+
+def reading_spots(tokens: list[Token], width: int, height: int) -> list[list]:
+    """Where to read a second time: each line's amount, or where its amount should be.
+    analyse(second=...) takes the readings in this same order."""
+    return [l.amount_quad or l.look_quad for l in _spot_lines(build_layout(tokens, width, height).lines)]
+
+
 def analyse(tokens: list[Token], width: int, height: int, *, taken_at: datetime | None = None,
-            book: PriceBook | None = None) -> ScanResult:
+            book: PriceBook | None = None, second: list | None = None) -> ScanResult:
+    """second: (text, confidence) from the amount reader for each of reading_spots(), or None."""
     layout = build_layout(tokens, width, height)
     lines = [l for l in layout.lines]
+    seconds: dict[int, tuple[str, float]] = {}
+    if second is not None:
+        spots = _spot_lines(lines)
+        if len(spots) == len(second):
+            seconds = {id(l): r for l, r in zip(spots, second) if r}
 
     # Pass 1: lines written cleanly ("12.00", good OCR) teach us this page's prices.
     page_book = PriceBook(None)
@@ -148,14 +233,15 @@ def analyse(tokens: list[Token], width: int, height: int, *, taken_at: datetime 
     entries: list[Entry] = []
     specials: list[Entry] = []
     for l in sorted(lines, key=lambda l: (l.column, l.row)):
-        amount, alts, status, reasons, conf = _choose(l, page_book)
+        amount, alts, status, reasons, conf = _choose(l, page_book, seconds.get(id(l)))
         if l.orphan:
             status = "check"
             reasons = ["amount with no item name next to it"] + reasons
         e = Entry(
-            id=f"c{l.column}r{l.row}", column=l.column, row=l.row, item=l.item or "?", qty=l.qty,
+            id=f"c{l.column}r{l.row}", column=l.column, row=l.row, item=l.item or "?", qty=l.qty or 1,   # no quantity written = one sold
             raw_amount=l.amount_raw, amount=amount, alternatives=alts, status=status,
             reasons=reasons, confidence=conf, bbox=l.bbox, special=l.special,
+            spot=l.amount_quad or l.look_quad,
         )
         (specials if l.special else entries).append(e)
 
@@ -196,7 +282,12 @@ def scan_photo(data: bytes, *, book: PriceBook | None = None,
     tokens = read_tokens(photo.bgr)
     step("lines", 0.85)
     h, w = photo.bgr.shape[:2]
-    result = analyse(tokens, w, h, taken_at=photo.taken_at or client_time, book=book)
+    second = None
+    reader = get_reader()
+    if reader is not None:
+        step("amounts", 0.9)
+        second = reader.read(photo.bgr, reading_spots(tokens, w, h))
+    result = analyse(tokens, w, h, taken_at=photo.taken_at or client_time, book=book, second=second)
     result.warnings = warnings + result.warnings
     result.stats["ocr_seconds"] = round(time.time() - t0, 1)
     result.stats["photo_time"] = photo.taken_at.isoformat() if photo.taken_at else None
