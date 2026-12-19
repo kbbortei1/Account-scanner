@@ -1,7 +1,7 @@
 // Account Scanner, hosted version: everything runs on the phone.
 // The photo is read in the browser (ocr.js + engine.js); saved days and the price
 // book live in this browser's storage. Nothing is uploaded anywhere.
-import { createOCR, cropAmount, pixelsOf } from "./ocr.js";
+import { createOCR, cropAmount, pixelsOf, pageLighting } from "./ocr.js";
 import { analyse, readingSpots, PriceBook } from "./engine.js";
 import { mergeResults } from "./fusion.js";
 import { wholeAmount, dayCSV, verified, unreviewed } from "./format.js";
@@ -258,11 +258,12 @@ async function reviewPhoto(file) {
     const q = { ...quality(page), W, H };
     if (pending !== file) return;
     const items = [
-      q.sharp >= 300 ? ["Sharp", ""] : ["Looks blurry. Hold still or wipe the lens.", "bad"],
+      q.sharp >= 300 ? ["Sharp", ""] : ["Looks blurry. Tap the figures to focus, then hold still.", "bad"],
       q.mean >= 70 ? ["Bright enough", ""] : ["Too dark. Move to better light.", "bad"],
       q.glare < 0.08 ? ["No strong glare", ""] : ["Glare on the page. Tilt the phone a little.", "bad"],
-      Math.max(W, H) >= 2000 ? [`Big enough (${W}×${H})`, ""] : [`Small photo (${W}×${H}). Use the camera at full size.`, "bad"],
+      Math.max(W, H) >= 2000 && Math.min(W, H) >= 1100 ? [`Big enough (${W}×${H})`, ""] : [`Small photo (${W}×${H}). Use the camera at full size.`, "bad"],
     ];
+    if (q.shadow) items.push(["Uneven light. Move the phone shadow off the figures and retake.", "bad"]);
     $("#checks").innerHTML = items.map(([t, c]) => `<li class="${c}">${t}</li>`).join("");
     const bad = items.some(([, c]) => c);
     $("#retakeBtn").className = bad ? "btn primary" : "btn outline";
@@ -294,7 +295,7 @@ function quality(src) {
     const lap = g[i - 1] + g[i + 1] + g[i - w] + g[i + w] - 4 * g[i];
     s += lap; s2 += lap * lap; n++;
   }
-  return { sharp: s2 / n - (s / n) ** 2, mean: sum / (w * h), glare: bright / (w * h) };
+  return { shadow: pageLighting(g, w, h), sharp: s2 / n - (s / n) ** 2, mean: sum / (w * h), glare: bright / (w * h) };
 }
 
 // Retake keeps the current photo until a new one is actually taken.
@@ -512,7 +513,8 @@ async function readPhoto(file, q, page, into = null) {
 function qualityWarnings(q) {
   if (!q) return [];
   const w = [];
-  if (Math.max(q.W, q.H) < 1600) w.push({ code: "small", severity: "warn", message: "The photo is small. Use the phone's camera at full resolution." });
+  if (Math.max(q.W, q.H) < 2000 || Math.min(q.W, q.H) < 1100) w.push({ code: "small", severity: "warn", message: "The photo is small. Use the phone's camera at full resolution." });
+  if (q.shadow) w.push({ code: "shadow", severity: "warn", message: "Uneven lighting. Check the figures in shaded areas." });
   if (q.sharp < 300) w.push({ code: "blur", severity: "warn", message: "The photo looks blurry. Hold the phone still, or wipe the lens." });
   if (q.mean < 70) w.push({ code: "dark", severity: "warn", message: "The photo is dark. Move to better light." });
   if (q.glare >= 0.08) w.push({ code: "glare", severity: "info", message: "There is glare on the page. Tilt the phone a little." });

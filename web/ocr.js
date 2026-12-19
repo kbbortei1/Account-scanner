@@ -119,7 +119,7 @@ export async function createOCR({ base = "./", onProgress = () => {}, preferGPU 
       const ids = results.flatMap(([text, score], i) =>
         score >= TEXT_SCORE && /[0-9].*[0-9]/.test(text) ? [i] : []);
       try {
-        const extra = await recognise(ids.map(i => cropInfo(grow(boxes[i].points))), rgba, w, h, stats,
+        const extra = await recognise(ids.map(i => ({ ...cropInfo(grow(boxes[i].points)), enhance: true })), rgba, w, h, stats,
           p => progress("read", 0.65 + 0.3 * p));
         extra.forEach(([text, score], k) => {
           if (score >= 0.85 && /[0-9].*[0-9]/.test(text)) again.set(ids[k], text);
@@ -613,6 +613,46 @@ function fillRecInput(batch, k, crop, rgba, w, h, imgW) {
       batch[off + 2 * plane + i] = R / 127.5 - 1;
     }
   }
+  if (crop.enhance) enhanceDigits(batch, off, imgW, resizedW, H);
+}
+
+// Only the independent retry gets contrast correction. Ignore isolated specks
+// and keep the model's zero padding and original photograph untouched.
+export function enhanceDigits(batch, off, width, active, height) {
+  const plane = width * height;
+  const hist = new Uint32Array(256);
+  for (let y = 0; y < height; y++) for (let x = 0; x < active; x++) {
+    const i = off + y * width + x;
+    hist[Math.round((3 + batch[i] + batch[i + plane] + batch[i + 2 * plane]) * 42.5)]++;
+  }
+  function percentile(f) {
+    let remaining = active * height * f;
+    for (let i = 0; i < 256; i++) if ((remaining -= hist[i]) <= 0) return i;
+    return 255;
+  }
+  const paper = percentile(0.85), range = paper - percentile(0.04);
+  if (range < 18 || range >= 170 || paper < 70) return;
+  const gain = Math.min(1.6, 170 / range);
+  const offset = Math.min(235, paper + 45) - paper * gain;
+  for (let c = 0; c < 3; c++) for (let y = 0; y < height; y++) for (let x = 0; x < active; x++) {
+    const i = off + c * plane + y * width + x;
+    batch[i] = Math.max(-1, Math.min(1, (batch[i] + 1) * gain + offset / 127.5 - 1));
+  }
+}
+
+// Check the writing area in nine sections so a bright margin cannot hide shadows.
+export function pageLighting(gray, width, height) {
+  const means = [];
+  for (let row = 0; row < 3; row++) for (let col = 0; col < 3; col++) {
+    let sum = 0, count = 0;
+    for (let y = Math.floor((row + 0.5) * height / 4); y < (row + 1.5) * height / 4; y++)
+      for (let x = Math.floor((col + 0.5) * width / 4); x < (col + 1.5) * width / 4; x++) {
+        sum += gray[y * width + x];
+        count++;
+      }
+    means.push(sum / count);
+  }
+  return Math.max(...means) - Math.min(...means) > 65;
 }
 
 function bilinear(rgba, w, h, x, y) {
