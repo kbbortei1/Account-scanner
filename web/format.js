@@ -104,6 +104,7 @@ export function dayCSV(day, scans) {
 // Only the current photo is decoded. Advance after a successful save.
 export class PhotoBatch {
   constructor(files, day = null) {
+    this.sameDate = true;
     this.day = day;
     this.queue = [];
     this.seen = new Set();
@@ -129,12 +130,12 @@ export class PhotoBatch {
   get current() { return this.queue[0]; }
   get remaining() { return Math.max(0, this.queue.length - 1); }
   advance(day) {
-    if (day) { this.day = day; this.saved++; }
+    if (day) { this.day = this.sameDate ? day : null; this.saved++; }
     this.queue.shift();
     return this.current;
   }
   applyDate(result) {
-    if (!this.day) return;
+    if (!this.sameDate || !this.day) return;
     const previous = result.date;
     result.date = {value:this.day, source:"batch", raw:previous?.raw || "", alternatives:[]};
     result.warnings = result.warnings.filter(w => w.code !== "no_date");

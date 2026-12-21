@@ -172,7 +172,7 @@ input { display:block; width:100%; min-height:48px; background:white; border:1px
 .double p { margin:6px 2px 0 }
 
 .spreadChoice { display:flex; gap:12px; align-items:center; min-height:54px; font-weight:700 }
-#twoPages { width:24px; height:24px; min-height:0; margin:0; accent-color:var(--red) }
+#twoPages,#sameDate { flex-shrink:0; width:24px; height:24px; min-height:0; margin:0; accent-color:var(--red) }
 #foldControls { padding-top:12px }
 #fold { accent-color:var(--red); padding:0; margin:0; background:transparent; border:none }
 #spreadSummary { padding:10px 0; font-weight:700; border-bottom:var(--rule) }

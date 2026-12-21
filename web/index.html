@@ -74,6 +74,11 @@
   <!-- 3. Photo review -->
   <section class="screen" data-screen="review">
     <header class="bar"><h1 id="reviewTitle">Check the photo</h1></header>
+    <div id="sameDateBox" hidden>
+      <label class="spreadChoice"><input type="checkbox" id="sameDate"> Are these photos for the same date?</label>
+      <label id="sharedDateLabel">Sales date<input type="date" id="sharedDate"></label>
+      <p id="separateHint" class="small muted" hidden>Each photo will use its own date. Check it before saving.</p>
+    </div>
     <label class="spreadChoice"><input id="twoPages" type="checkbox"> Two pages, same date</label>
     <canvas id="preview" class="preview"></canvas>
     <div id="foldControls" hidden>

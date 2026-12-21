@@ -37,3 +37,13 @@ test("three photos, one CSV and cash balance including pesewas", () => {
   assert.equal(cashBalance("18.05",17.50),0.55);
   assert.equal(cashBalance("oops",17.50),null);
 });
+
+test("separate dates leave every photo with its own date", () => {
+  const batch = new PhotoBatch([photo("a"),photo("b")],"2026-12-21");
+  batch.sameDate = false;
+  batch.advance("2026-12-21");
+  const result = {date:{source:"page",value:"2026-12-19"},warnings:[]};
+  batch.applyDate(result);
+  assert.equal(result.date.value,"2026-12-19");
+  assert.equal(result.date.source,"page");
+});

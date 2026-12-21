@@ -220,12 +220,34 @@ $("#scanBtn").addEventListener("click", (e) => {
 // secondFor: the page a second photo is for (double-check), or null for a new page
 let secondFor = null;
 let batch = null;
+$("#sameDate").addEventListener("change", () => {
+  if (!batch) return;
+  batch.sameDate = $("#sameDate").checked;
+  updateBatch();
+});
+$("#sharedDate").addEventListener("change", () => {
+  if (batch) batch.day = $("#sharedDate").value;
+  updateBatch();
+});
 function updateBatch() {
+  const ask = !!batch && !secondFor && !!(batch.remaining || batch.saved || batch.day || batch.askDate);
+  $("#sameDateBox").hidden = !ask;
+  if (ask) {
+    batch.askDate = true;
+    if (batch.day == null) {
+      const now = new Date();
+      batch.day = new Date(now.getTime() - now.getTimezoneOffset()*60000).toISOString().slice(0,10);
+    }
+    $("#sameDate").checked = batch.sameDate;
+    $("#sharedDateLabel").hidden = !batch.sameDate;
+    $("#separateHint").hidden = batch.sameDate;
+    $("#sharedDate").value = batch.day;
+  }
   $("#batchControls").hidden = !!secondFor;
   $("#skipPhoto").hidden = !batch?.remaining;
   if (!batch) return;
   $("#batchStatus").textContent = "Photo " + (batch.saved + 1) + " of " + (batch.saved + batch.queue.length)
-    + (batch.day ? " / " + fmtDate(batch.day) : " / First saved date applies to all");
+    + (batch.sameDate && batch.day ? " / " + fmtDate(batch.day) : " / Check the date on each photo");
 }
 function nextPhoto() {
   $("#twoPages").checked = false;
@@ -243,6 +265,7 @@ for (const id of ["#cameraInput", "#galleryInput", "#introCameraInput", "#second
       if (!batch || secondFor) return;
       if (batch.likelyRepeat(files) && !confirm("A photo looks like one already selected. Add it again and count its sales twice?")) return;
       batch.append(files);
+      window.scrollTo(0, 0);
       updateBatch();
       toast(files.length + " added. " + batch.queue.length + " photos to read.");
       return;
@@ -366,6 +389,7 @@ $("#retakeBtn").addEventListener("click", () => $("#cameraInput").click());
 $("#usePhotoBtn").addEventListener("click", () => {
   if (!pending) { show("start", "replace"); return; }
   if (!pendingPage) { toast(pendingFailed ? "This photo could not be opened. Take it again." : "Still opening the photo…"); return; }
+  if (!secondFor && batch?.askDate && batch.sameDate && !batch.day) { toast("Select a sales date first."); return; }
   const split = $("#twoPages").checked ? Math.round(pendingPage.width * Number($("#fold").value) / 100) : 0;
   readPhoto(pending, pendingQuality, pendingPage, secondFor, split);
   secondFor = null;
@@ -671,7 +695,7 @@ function recount() {
 function render() {
   const r = scan.result;
   $("#dateChip").textContent = "Edit date · " + fmtDate(r.date.value);
-  $("#dateSource").textContent = { page: "read from the page", "page (year from photo date)": "from the page; year from photo date", photo: "from the photo's date", batch: "same day as earlier photos", user: "set by you" }[r.date.source] || r.date.source;
+  $("#dateSource").textContent = { page: "read from the page", "page (year from photo date)": "from the page; year from photo date", photo: "from the photo's date", batch: "selected sales date", user: "set by you" }[r.date.source] || r.date.source;
   const nCheck = toCheck().length;
   $("#total").textContent = cedis(r.total);
   const auto = automatic().length;
