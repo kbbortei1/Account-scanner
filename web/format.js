@@ -150,3 +150,21 @@ export function cashBalance(input, total) {
   const cash = moneyInput(input);
   return cash === null ? null : roundMoney(cash - total);
 }
+
+// Replace the stored copy when a photo is being edited. Never sum a scan twice.
+export function photoOrder(a,b) {
+  return (a.created || a.id).localeCompare(b.created || b.id) || a.id.localeCompare(b.id);
+}
+export function photoSummary(scans, current = null) {
+  const unique = new Map();
+  for (const s of scans) {
+    if (!current || s.result.date.value === current.result.date.value) unique.set(s.id, s);
+  }
+  if (current) unique.set(current.id, current);
+  const photos = [...unique.values()].sort(photoOrder);
+  const cents = photos.reduce((n,s) => n + Math.round(s.result.total * 100), 0);
+  return {photos, total:cents / 100,
+    pages: photos.reduce((n,s) => n + (s.result.spread ? 2 : 1), 0),
+    unchecked: photos.reduce((n,s) => n + unreviewed(s), 0),
+    missing: photos.reduce((n,s) => n + s.result.entries.filter(e => e.status !== "excluded" && e.amount == null).length, 0)};
+}

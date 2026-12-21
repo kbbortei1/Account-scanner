@@ -177,3 +177,8 @@ input { display:block; width:100%; min-height:48px; background:white; border:1px
 #fold { accent-color:var(--red); padding:0; margin:0; background:transparent; border:none }
 #spreadSummary { padding:10px 0; font-weight:700; border-bottom:var(--rule) }
 #spreadSummary div { display:flex; justify-content:space-between; gap:8px; padding:4px 0 }
+
+.photoTotals { padding:12px 0; border-bottom:var(--rule) }
+.photoTotals div { display:flex; gap:8px; justify-content:space-between; padding:5px 0 }
+.photoTotals strong { color:var(--red) }
+#batchNote { font-weight:700; margin:10px 0 }

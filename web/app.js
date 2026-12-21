@@ -4,7 +4,7 @@
 import { createOCR, cropAmount, pixelsOf, pageLighting, possibleStrike } from "./ocr.js";
 import { analyse, readingSpots, PriceBook } from "./engine.js";
 import { mergeResults, joinSpread } from "./fusion.js";
-import { PhotoBatch, cashBalance, checkScan, roundMoney, excessive, moneyInput, dayCSV, verified, unreviewed } from "./format.js";
+import { photoOrder, photoSummary, PhotoBatch, cashBalance, checkScan, roundMoney, excessive, moneyInput, dayCSV, verified, unreviewed } from "./format.js";
 
 const $ = (s) => document.querySelector(s);
 // Preferences are best-effort: a full or blocked localStorage must never stop a scan.
@@ -206,7 +206,7 @@ async function openDay(day, how = "push") {
   $("#dayTitle").dataset.day = day;
   $("#dayTitle").textContent = fmtDate(day);
   $("#dayTotal").textContent = (sum.unchecked ? "Estimate " : "") + cedis(sum.total);
-  $("#dayNote").textContent = `${sum.pages} page${sum.pages > 1 ? "s" : ""}${sum.unchecked ? ` · ${sum.unchecked} not checked` : ""}`;
+  $("#dayNote").textContent = scans.length + " photos / " + `${sum.pages} page${sum.pages > 1 ? "s" : ""}${sum.unchecked ? ` · ${sum.unchecked} not checked` : ""}`;
   $("#dayPages").innerHTML = scans.map((s, i) => `<li><button data-act="openscan" data-id="${esc(s.id)}"><span>Scan ${i + 1}${s.result.spread ? " (2 pages)" : ""} · ${s.result.entries.length} lines<small>${unreviewed(s) ? `<b class="st-check">Unverified ${unreviewed(s)}</b>` : '<b class="st-ok">Checked</b>'}</small></span>
       <span>${cedis(s.result.total)}</span></button></li>`).join("");
   setCsvLink($("#dayCsvLink"), day, scans);
@@ -243,6 +243,11 @@ function updateBatch() {
     $("#separateHint").hidden = batch.sameDate;
     $("#sharedDate").value = batch.day;
   }
+  $("#readAllBox").hidden = !!secondFor || !batch?.remaining || !batch.sameDate;
+  $("#readAllBtn").textContent = "Read all " + (batch?.queue.length || 1) + " photos";
+  $("#readAllHint").textContent = $("#twoPages").checked
+    ? "Use the same fold position for every photo. For different layouts, use one photo at a time."
+    : "Each image will be read as a separate page. You can review all the amounts before saving.";
   $("#batchControls").hidden = !!secondFor;
   $("#skipPhoto").hidden = !batch?.remaining;
   if (!batch) return;
@@ -313,8 +318,20 @@ function previewFold() {
     ctx.fillRect(x-2, 0, 4, canvas.height);
   }
 }
-$("#twoPages").addEventListener("change", previewFold);
+$("#twoPages").addEventListener("change", () => { previewFold(); updateBatch(); });
 $("#fold").addEventListener("input", previewFold);
+
+async function preparePage(file) {
+    // the page image, at most 3000 px (same as the laptop version); decoded once and
+    // kept for the read, so a big photo is not decoded twice
+    const bmp = await decode(file);
+    const W = bmp.width, H = bmp.height;
+    const s = Math.min(1, 3000 / Math.max(W, H));
+    const page = canvasOf(Math.round(W * s), Math.round(H * s));
+    page.getContext("2d").drawImage(bmp, 0, 0, page.width, page.height);
+    bmp.close?.();
+    return {page,W,H};
+}
 
 async function reviewPhoto(file) {
   if (busy) { toast("Still reading the last page. Please wait.", 3000); return; }
@@ -328,14 +345,7 @@ async function reviewPhoto(file) {
   $("#checks").innerHTML = "<li class='muted'>Checking…</li>";
   warmUp().catch(() => {});                   // start loading the reader in the background
   try {
-    // the page image, at most 3000 px (same as the laptop version); decoded once and
-    // kept for the read, so a big photo is not decoded twice
-    const bmp = await decode(file);
-    const W = bmp.width, H = bmp.height;
-    const s = Math.min(1, 3000 / Math.max(W, H));
-    const page = canvasOf(Math.round(W * s), Math.round(H * s));
-    page.getContext("2d").drawImage(bmp, 0, 0, page.width, page.height);
-    bmp.close?.();
+    const {page,W,H} = await preparePage(file);
     if (pending !== file) return;             // another photo was chosen meanwhile
     const canvas = $("#preview");
     const scale = Math.min(1, 900 / Math.max(page.width, page.height));
@@ -515,16 +525,47 @@ function setStage(stage) {
 let shown = 0;
 function bump(p) { shown = Math.max(shown, p); $("#progressBar").style.width = Math.round(shown * 100) + "%"; }
 
-async function readPhoto(file, q, page, into = null, split = 0) {
-  if (busy) { show("reading", "replace"); return; }
+$("#readAllBtn").addEventListener("click", async () => {
+  if (!batch?.remaining || busy || secondFor) return;
+  if (!pendingPage || !batch.day) { toast("Check the photo and select the sales date."); return; }
+  const group = batch;
+  const ratio = $("#twoPages").checked ? Number($("#fold").value) / 100 : 0;
+  group.drafts = [];
+  busy = true;
+  show("reading", "replace");
+  try {
+    for (const [i, file] of group.queue.entries()) {
+      if (current() !== "reading" || batch !== group) break;
+      $("#readingTitle").textContent = "Reading photo " + (i+1) + " of " + group.queue.length;
+      const {page,W,H} = i ? await preparePage(file) : {page:pendingPage};
+      if (current() !== "reading" || batch !== group) break;
+      const q = i ? {...quality(page), W,H} : pendingQuality;
+      const draft = await readPhoto(file,q,page,null,Math.round(page.width * ratio),group);
+      group.drafts.push(draft);
+    }
+  } catch (err) {
+    toast("Stopped at photo " + (group.drafts.length+1) + ". " + err.message, 6000);
+  } finally {
+    busy = false;
+  }
+  if (current() !== "reading" || group !== batch) return;
+  if (!group.drafts.length) { nextPhoto(); return; }
+  group.scanId = group.drafts[0].id;
+  store.set("openScan",group.scanId);
+  await openResults(group.drafts[0],"replace");
+});
+
+async function readPhoto(file, q, page, into = null, split = 0, group = null) {
+  if (!group && busy) { show("reading", "replace"); return; }
+  if (!group) $("#readingTitle").textContent = "Reading the page...";
   busy = true;
   releasePage();
   show("reading", "replace");                 // Back from here goes to the start, not to this photo again
   shown = 0; bump(0.02);
   try {
     const src = $("#preview"), dst = $("#readingThumb");
-    dst.width = src.width; dst.height = src.height;
-    try { dst.getContext("2d").drawImage(src, 0, 0); } catch {}
+    dst.width = src.width; dst.height = group ? Math.round(src.width * page.height / page.width) : src.height;
+    try { dst.getContext("2d").drawImage(group ? page : src, 0, 0, dst.width, dst.height); } catch {}
     const firstTime = !store.get("readerCached");
     $("#readingNote").textContent = firstTime
       ? "First time only: downloading the reader (about 25 MB). After this it works offline."
@@ -610,23 +651,26 @@ async function readPhoto(file, q, page, into = null, split = 0) {
     const id = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14) + "-" + Math.random().toString(36).slice(2, 6);
     const blob = await toJpeg(page, 0.88);
     const s = { id, created: new Date().toISOString(), confirmed: false, result };
-    if (batch?.current === file) {
+    if (group) group.applyDate(s.result);
+    else if (batch?.current === file) {
       batch.applyDate(s.result);
       batch.scanId = id;
     }
     checkScan(s);
     await addScan(s, blob);
+    if (group) return s;
     store.set("openScan", id);
     bump(1);
     busy = false;
     if (current() === "reading") await openResults(s, "replace");
     else { toast("The page has been read. Find it under “Not saved yet”.", 4000); if (current() === "start") loadDays(); }
   } catch (e) {
+    if (group) throw e;
     const msg = "Could not read the photo: " + (e.message || e);
     if (current() === "reading") fail(new Error(msg));
     else toast(msg, 5000);                    // the user has moved on: don't take over their screen
   } finally {
-    busy = false;
+    if (!group) busy = false;
     if (pending === file) { pending = null; pendingPage = null; pendingQuality = null; }
   }
 }
@@ -660,7 +704,9 @@ async function openScan(id, how = "push") {
   else { toast("That page is no longer on this phone."); if (how === "none") show("start", "none"); }
 }
 
+let previousSales = null;
 async function openResults(s, how = "push") {
+  previousSales = null;
   releasePage();
   if (scan?.id !== s.id) $("#cashInput").value = "";
   scan = s; tab = toCheck().length ? "check" : "all";
@@ -692,6 +738,42 @@ function recount() {
   r.stats.lines = r.entries.length;
 }
 
+function listPhotos(target, sum, activeId, waiting = 0) {
+  const partial = waiting || sum.missing;
+  const label = partial ? "Partial day total" : sum.unchecked || sum.photos.some(s => !s.confirmed) ? "Day estimate" : "Day total";
+  const lines = sum.photos.map((s, i) => {
+    const state = s.id === activeId ? "reviewing" : s.confirmed ? "saved" : "to review";
+    return "<div><span>Photo " + (i+1) + " / " + state + (s.result.spread ? " (2 pages)" : "") +
+      "</span><span>" + cedis(s.result.total) + "</span></div>";
+  });
+  target.innerHTML = lines.join("") + "<div><strong>" + label + "</strong><strong>" + cedis(sum.total) + "</strong></div>";
+}
+
+function renderPhotoTotals() {
+  const day = scan.result.date.value;
+  const target = $("#photoTotals");
+  if (previousSales?.day !== day) {
+    const request = previousSales = {day};
+    target.hidden = false;
+    target.textContent = "Checking saved photos...";
+    dayScans(day).then(scans => {
+      if (previousSales !== request) return;
+      request.scans = scans;
+      if (current() === "results") renderPhotoTotals();
+    }).catch(() => {
+      if (previousSales === request) target.textContent = "Could not load earlier photos. Only this photo is shown.";
+    });
+    return;
+  }
+  if (!previousSales.scans) return;
+  const group = batch?.scanId === scan.id ? batch : null;
+  const others = group?.drafts?.slice(1) || [];
+  const sum = photoSummary([...previousSales.scans, ...others],scan);
+  const waiting = (group?.remaining || 0) - others.length;
+  target.hidden = sum.photos.length < 2 && !waiting;
+  listPhotos(target, sum, scan.id, waiting);
+}
+
 function render() {
   const r = scan.result;
   $("#dateChip").textContent = "Edit date · " + fmtDate(r.date.value);
@@ -717,9 +799,14 @@ function render() {
     $("#warnings").insertAdjacentHTML("beforeend", `<div class="warn">Excluded: column ${e.column}, line ${e.row} &middot; ${esc(e.item)} ${amt(e.amount)}
       <button class="btn link" data-act="restore" data-id="${esc(e.id)}">Restore to review</button></div>`);
   }
-  const remaining = batch?.scanId === scan.id ? batch.remaining : 0;
+  const active = batch?.scanId === scan.id ? batch : null;
+  const remaining = active?.remaining || 0;
+  const waiting = remaining - Math.max(0,(active?.drafts?.length || 0)-1);
+  const position = active && (remaining || active.saved) ? "Batch photo " + (active.saved+1) + " of " + (active.saved+1+remaining) : "This photo";
+  $("#pageLabel").textContent = position + " / " + $("#pageLabel").textContent;
+  renderPhotoTotals();
   $("#batchNote").hidden = !remaining;
-  $("#batchNote").textContent = remaining + " more photos waiting. Check the date before saving.";
+  $("#batchNote").textContent = waiting ? waiting + " more to scan. They are not included yet." : remaining + " more to review. Save each photo to include it in the final total.";
   $("#saveBtn").textContent = remaining ? "Save & next photo (" + remaining + " left)" : scan.confirmed ? "Save changes" : "Confirm & save";
   const summary = $("#spreadSummary");
   summary.hidden = !r.spread;
@@ -983,7 +1070,16 @@ $("#saveBtn").addEventListener("click", async () => {
   const day = s.result.date.value;
   if (batch?.scanId === s.id && gen === navGen && scan === s) {
     batch.scanId = null;
-    if (batch.advance(day)) { nextPhoto(); return; }
+    batch.drafts?.shift();
+    if (batch.advance(day)) {
+      const next = batch.drafts?.[0];
+      if (next) {
+        batch.scanId = next.id;
+        store.set("openScan",next.id);
+        await openResults(next,"replace");
+      } else nextPhoto();
+      return;
+    }
     batch = null;
   }
   let scans = null;
@@ -991,13 +1087,15 @@ $("#saveBtn").addEventListener("click", async () => {
   const pageOnly = !scans;                    // the other pages could not be loaded: say so
   if (pageOnly) scans = [s];
   const sum = summarise(scans);
-  const r = s.result;
   $("#savedTitle").textContent = "Saved: " + fmtDate(day);
+  $("#savedPhotos").hidden = pageOnly || scans.length < 2;
+  if (!pageOnly) listPhotos($("#savedPhotos"), sum, null);
   $("#savedTotal").textContent = (sum.unchecked ? "Estimate " : "") + cedis(sum.total);
-  const corrected = r.entries.filter((e) => e.status === "corrected").length, excl = r.entries.filter((e) => e.status === "excluded").length;
-  $("#savedNote").textContent = (pageOnly ? "This page only: the day's other pages could not be loaded, so this is not the day total. " : "")
-    + (sum.pages > 1 ? `Day total of ${sum.pages} pages (this scan ${cedis(r.total)}). ` : "")
-    + `${r.entries.length} lines · ${corrected} corrected · ${excl} not a sale${n ? ` · ${n} unchecked` : ""}`;
+  const lines = scans.flatMap(photo => photo.result.entries);
+  const excluded = lines.filter(e => e.status === "excluded").length;
+  $("#savedNote").textContent = pageOnly ? "Only this photo is available. The day total could not be loaded." :
+    scans.length + " photos / " + sum.pages + " pages / " + (lines.length - excluded - sum.missing) +
+    " sales counted / " + excluded + " excluded / " + sum.unchecked + " unverified";
   setCsvLink($("#csvLink"), day, scans, pageOnly);
   $("#continueDay").textContent = "Add more photos to " + fmtDate(day);
   $("#dayCash").value = "";
@@ -1017,12 +1115,8 @@ $("#dayCash").addEventListener("input", e => {
     label + (diff === 0 ? "Cash matches sales." : "Cash is " + cedis(Math.abs(diff)) + (diff > 0 ? " above sales." : " below sales."));
 });
 
-const dayScans = async (day) => (await allScans()).filter((s) => s.confirmed && s.result.date.value === day).sort((a, b) => (a.id < b.id ? -1 : 1));
-const summarise = (scans) => ({
-  total: scans.reduce((a, s) => a + s.result.total, 0),
-  pages: scans.reduce((n, s) => n + (s.result.spread ? 2 : 1), 0),
-  unchecked: scans.reduce((a, s) => a + unreviewed(s), 0),
-});
+const dayScans = async (day) => (await allScans()).filter((s) => s.confirmed && s.result.date.value === day).sort(photoOrder);
+const summarise = scans => photoSummary(scans);
 
 function setCsvLink(link, day, scans, pageOnly = false) {
   if (link.href.startsWith("blob:")) URL.revokeObjectURL(link.href);
