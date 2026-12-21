@@ -4,7 +4,7 @@
 import { createOCR, cropAmount, pixelsOf, pageLighting, possibleStrike } from "./ocr.js";
 import { analyse, readingSpots, PriceBook } from "./engine.js";
 import { mergeResults, joinSpread } from "./fusion.js";
-import { checkScan, roundMoney, excessive, moneyInput, dayCSV, verified, unreviewed } from "./format.js";
+import { PhotoBatch, cashBalance, checkScan, roundMoney, excessive, moneyInput, dayCSV, verified, unreviewed } from "./format.js";
 
 const $ = (s) => document.querySelector(s);
 // Preferences are best-effort: a full or blocked localStorage must never stop a scan.
@@ -203,6 +203,7 @@ async function openDay(day, how = "push") {
   if (!scans.length) { toast("Nothing is saved for this day any more."); if (how === "none") show("start", "none"); return; }
   if (scans.length === 1 && how === "push") { openScan(scans[0].id); return; }
   const sum = summarise(scans);
+  $("#dayTitle").dataset.day = day;
   $("#dayTitle").textContent = fmtDate(day);
   $("#dayTotal").textContent = (sum.unchecked ? "Estimate " : "") + cedis(sum.total);
   $("#dayNote").textContent = `${sum.pages} page${sum.pages > 1 ? "s" : ""}${sum.unchecked ? ` · ${sum.unchecked} not checked` : ""}`;
@@ -218,21 +219,59 @@ $("#scanBtn").addEventListener("click", (e) => {
 });
 // secondFor: the page a second photo is for (double-check), or null for a new page
 let secondFor = null;
-for (const id of ["#cameraInput", "#galleryInput", "#introCameraInput", "#secondInput"]) {
+let batch = null;
+function updateBatch() {
+  $("#batchControls").hidden = !!secondFor;
+  $("#skipPhoto").hidden = !batch?.remaining;
+  if (!batch) return;
+  $("#batchStatus").textContent = "Photo " + (batch.saved + 1) + " of " + (batch.saved + batch.queue.length)
+    + (batch.day ? " / " + fmtDate(batch.day) : " / First saved date applies to all");
+}
+function nextPhoto() {
+  $("#twoPages").checked = false;
+  $("#fold").value = 50;
+  reviewPhoto(batch.current);
+}
+for (const id of ["#cameraInput", "#galleryInput", "#introCameraInput", "#secondInput",
+                  "#moreCamera", "#moreGallery", "#nextCamera", "#nextGallery", "#dayCamera", "#dayGallery"]) {
   $(id).addEventListener("change", (e) => {
-    store.set("seenIntro", true);
-    const file = e.target.files[0];
+    const files = Array.from(e.target.files);
     e.target.value = "";
-    if (!file) return;
-    if (id === "#secondInput") { if (!scan) return; secondFor = scan.id; }
-    else if (!(id === "#cameraInput" && current() === "review" && secondFor)) secondFor = null;   // Retake keeps the mode
-    if (!(id === "#cameraInput" && current() === "review")) {
-      $("#twoPages").checked = !!secondFor && !!scan?.result.spread;
-      $("#fold").value = 50;
+    if (!files.length || busy) return;
+    store.set("seenIntro", true);
+    if (id.startsWith("#more")) {
+      if (!batch || secondFor) return;
+      if (batch.likelyRepeat(files) && !confirm("A photo looks like one already selected. Add it again and count its sales twice?")) return;
+      batch.append(files);
+      updateBatch();
+      toast(files.length + " added. " + batch.queue.length + " photos to read.");
+      return;
     }
-    reviewPhoto(file);
+    if (id === "#cameraInput" && current() === "review") {
+      if (!secondFor && batch) { batch.queue[0] = files[0]; batch.seen.add(batch.key(files[0])); }
+      reviewPhoto(files[0]);
+      return;
+    }
+    if (id === "#secondInput") {
+      if (!scan) return;
+      secondFor = scan.id;
+      $("#twoPages").checked = !!scan.result.spread;
+      $("#fold").value = 50;
+      reviewPhoto(files[0]);
+      return;
+    }
+    secondFor = null;
+    const day = id.startsWith("#next") ? savedDay.day : id.startsWith("#day") ? $("#dayTitle").dataset.day : null;
+    batch = new PhotoBatch(files, day);
+    nextPhoto();
   });
 }
+$("#skipPhoto").addEventListener("click", () => {
+  if (batch?.remaining && !busy && confirm("Skip this photo without adding its sales?")) {
+    batch.advance();
+    nextPhoto();
+  }
+});
 
 // ---- Photo review: quick quality checks before the slow read
 let pending = null, pendingQuality = null, pendingPage = null, pendingFailed = false;
@@ -256,11 +295,12 @@ $("#fold").addEventListener("input", previewFold);
 
 async function reviewPhoto(file) {
   if (busy) { toast("Still reading the last page. Please wait.", 3000); return; }
+  updateBatch();
   pending = file; pendingQuality = null; pendingPage = null; pendingFailed = false;
   $("#twoPages").disabled = !!secondFor;
   previewFold();
   // the intro (first run) is replaced too: Back from here goes to the start
-  show("review", ["review", "intro"].includes(current()) ? "replace" : "push");
+  show("review", ["review", "intro", "results"].includes(current()) ? "replace" : "push");
   $("#reviewTitle").textContent = secondFor ? "Check the second photo" : "Check the photo";
   $("#checks").innerHTML = "<li class='muted'>Checking…</li>";
   warmUp().catch(() => {});                   // start loading the reader in the background
@@ -546,6 +586,10 @@ async function readPhoto(file, q, page, into = null, split = 0) {
     const id = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14) + "-" + Math.random().toString(36).slice(2, 6);
     const blob = await toJpeg(page, 0.88);
     const s = { id, created: new Date().toISOString(), confirmed: false, result };
+    if (batch?.current === file) {
+      batch.applyDate(s.result);
+      batch.scanId = id;
+    }
     checkScan(s);
     await addScan(s, blob);
     store.set("openScan", id);
@@ -627,7 +671,7 @@ function recount() {
 function render() {
   const r = scan.result;
   $("#dateChip").textContent = "Edit date · " + fmtDate(r.date.value);
-  $("#dateSource").textContent = { page: "read from the page", "page (year from photo date)": "from the page; year from photo date", photo: "from the photo's date", user: "set by you" }[r.date.source] || r.date.source;
+  $("#dateSource").textContent = { page: "read from the page", "page (year from photo date)": "from the page; year from photo date", photo: "from the photo's date", batch: "same day as earlier photos", user: "set by you" }[r.date.source] || r.date.source;
   const nCheck = toCheck().length;
   $("#total").textContent = cedis(r.total);
   const auto = automatic().length;
@@ -649,7 +693,10 @@ function render() {
     $("#warnings").insertAdjacentHTML("beforeend", `<div class="warn">Excluded: column ${e.column}, line ${e.row} &middot; ${esc(e.item)} ${amt(e.amount)}
       <button class="btn link" data-act="restore" data-id="${esc(e.id)}">Restore to review</button></div>`);
   }
-  $("#saveBtn").textContent = scan.confirmed ? "Save changes" : "Confirm & save";
+  const remaining = batch?.scanId === scan.id ? batch.remaining : 0;
+  $("#batchNote").hidden = !remaining;
+  $("#batchNote").textContent = remaining + " more photos waiting. Check the date before saving.";
+  $("#saveBtn").textContent = remaining ? "Save & next photo (" + remaining + " left)" : scan.confirmed ? "Save changes" : "Confirm & save";
   const summary = $("#spreadSummary");
   summary.hidden = !r.spread;
   if (r.spread) {
@@ -853,7 +900,7 @@ $("#dateInput").addEventListener("change", async (ev) => {
   const r = scan.result, oldDate = r.date, oldWarnings = r.warnings;
   await commit(() => {
     r.date = { ...r.date, value: ev.target.value, source: "user" };
-    r.warnings = r.warnings.filter((w) => w.code !== "no_date" && w.code !== "spread_date");
+    r.warnings = r.warnings.filter((w) => w.code !== "no_date" && w.code !== "spread_date" && w.code !== "batch_date");
   }, () => { r.date = oldDate; r.warnings = oldWarnings; });
 });
 
@@ -886,6 +933,8 @@ let saving = false;
 $("#saveBtn").addEventListener("click", async () => {
   if (saving || !scan || scan.deleting) return;
   if (toCheck().some(e => e.amount == null)) { tab = "check"; render(); toast("Enter the missing amounts or mark them as not a sale before saving.", 4500); return; }
+  if (scan.result.warnings.some(w => w.code === "batch_date") &&
+      !confirm("The handwritten date looks different. Save under " + fmtDate(scan.result.date.value) + "?")) return;
   if (scan.result.spread && scan.result.warnings.some(w => w.code === "spread_date" || w.code === "empty_side") &&
       !confirm("Check the page warnings. Save both sides together under " + fmtDate(scan.result.date.value) + "?")) return;
   const n = toCheck().length;
@@ -908,6 +957,11 @@ $("#saveBtn").addEventListener("click", async () => {
 
   // the day's figures: every saved page with this date, so screen, copy and CSV agree
   const day = s.result.date.value;
+  if (batch?.scanId === s.id && gen === navGen && scan === s) {
+    batch.scanId = null;
+    if (batch.advance(day)) { nextPhoto(); return; }
+    batch = null;
+  }
   let scans = null;
   try { scans = await dayScans(day); } catch {}
   const pageOnly = !scans;                    // the other pages could not be loaded: say so
@@ -921,11 +975,23 @@ $("#saveBtn").addEventListener("click", async () => {
     + (sum.pages > 1 ? `Day total of ${sum.pages} pages (this scan ${cedis(r.total)}). ` : "")
     + `${r.entries.length} lines · ${corrected} corrected · ${excl} not a sale${n ? ` · ${n} unchecked` : ""}`;
   setCsvLink($("#csvLink"), day, scans, pageOnly);
+  $("#continueDay").textContent = "Add more photos to " + fmtDate(day);
+  $("#dayCash").value = "";
+  $("#dayCash").parentElement.hidden = pageOnly;
+  $("#dayDiff").textContent = "";
   savedDay = { day, unchecked: sum.unchecked, total: sum.total, pages: sum.pages, pageOnly };
   if (gen === navGen && scan === s) show("saved", "replace");
   else toast("Saved");
 });
 let savedDay = null;
+$("#dayCash").addEventListener("input", e => {
+  if (!savedDay || savedDay.pageOnly) return;
+  const value = e.target.value.trim();
+  const diff = cashBalance(value, savedDay.total);
+  const label = savedDay.unchecked ? "Estimated sales. " : "";
+  $("#dayDiff").textContent = !value ? "" : diff === null ? "Enter cash as 450 or 450.50" :
+    label + (diff === 0 ? "Cash matches sales." : "Cash is " + cedis(Math.abs(diff)) + (diff > 0 ? " above sales." : " below sales."));
+});
 
 const dayScans = async (day) => (await allScans()).filter((s) => s.confirmed && s.result.date.value === day).sort((a, b) => (a.id < b.id ? -1 : 1));
 const summarise = (scans) => ({

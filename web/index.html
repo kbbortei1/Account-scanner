@@ -25,8 +25,8 @@
       <input type="file" accept="image/*" capture="environment" id="cameraInput" class="file">
     </label>
     <label class="btn outline">
-      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3h18v18H3z M3 18l6-6 4 4 3-3 5 5 M16 8h.1"/></svg> Choose a photo
-      <input type="file" accept="image/*" id="galleryInput" class="file">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3h18v18H3z M3 18l6-6 4 4 3-3 5 5 M16 8h.1"/></svg> Choose one or more photos
+      <input type="file" accept="image/*" multiple id="galleryInput" class="file">
     </label>
 
     </div>
@@ -39,7 +39,7 @@
     <h2 class="section">Teach it your handwriting</h2>
     <div class="teach">
       <p class="muted">Saved pages can train a reader for your own handwriting, on a computer. The file stays with you: it is never uploaded.</p>
-      <button class="btn outline" id="exportBtn">Export training data</button>
+      <button class="btn outline" id="exportBtn">Export training photos (.json)</button>
       <label class="btn outline">Load my own reader
         <input type="file" accept=".onnx" id="modelInput" class="file">
       </label>
@@ -81,6 +81,15 @@
       <input id="fold" type="range" min="30" max="70" value="50" step="0.5">
       <p class="muted small">Both pages share one date. A single page with two columns can stay in one-page mode.</p>
     </div>
+    <div id="batchControls">
+      <p id="batchStatus" aria-live="polite"></p>
+      <div class="row2">
+        <label class="btn outline">+ Camera<input type="file" accept="image/*" capture="environment" class="file" id="moreCamera"></label>
+        <label class="btn outline">+ Gallery<input type="file" accept="image/*" multiple class="file" id="moreGallery"></label>
+      </div>
+      <p class="small muted">Add separate pages for the same day. Avoid overlapping photos. Review and save each photo in order.</p>
+      <button class="btn link" id="skipPhoto" hidden>Skip this photo</button>
+    </div>
     <ul class="checks" aria-live="polite" id="checks"></ul>
     <div class="row2">
       <button class="btn outline" id="retakeBtn">Retake</button>
@@ -120,6 +129,7 @@
         <button role="tab" id="tabAll" aria-selected="false">All (<span id="nAll">0</span>)</button>
       </div>
     </div>
+    <div id="batchNote" class="warn" hidden></div>
     <div id="spreadSummary" hidden></div>
     <div id="warnings"></div>
     <button class="btn outline" id="reviewAll" hidden>Review remaining lines</button>
@@ -148,6 +158,10 @@
       <div class="total" id="dayTotal"></div>
       <div class="small" id="dayNote"></div>
     </div>
+    <div class="row2">
+        <label class="btn outline">+ Camera<input type="file" accept="image/*" capture="environment" class="file" id="dayCamera"></label>
+        <label class="btn outline">+ Gallery<input type="file" accept="image/*" multiple class="file" id="dayGallery"></label>
+      </div>
     <h2 class="section">Pages</h2>
     <ul class="days" id="dayPages"></ul>
     <a class="btn primary big" id="dayCsvLink" download>Download CSV for the day</a>
@@ -160,7 +174,14 @@
     <h1 class="center" id="savedTitle">Saved</h1>
     <p class="center total" id="savedTotal"></p>
     <p class="center muted" id="savedNote"></p>
+    <h2 class="section" id="continueDay">Add to this day</h2>
+    <div class="row2">
+        <label class="btn outline">+ Camera<input type="file" accept="image/*" capture="environment" class="file" id="nextCamera"></label>
+        <label class="btn outline">+ Gallery<input type="file" accept="image/*" multiple class="file" id="nextGallery"></label>
+      </div>
     <a class="btn primary big" id="csvLink" download>Download CSV</a>
+    <label class="cash">Cash for the whole day<input type="text" inputmode="decimal" id="dayCash" placeholder="0.00"></label>
+    <p id="dayDiff" aria-live="polite"></p>
     <button class="btn outline" id="copyTotalBtn">Copy total as text</button>
     <button class="btn outline" data-go="start">Scan another day</button>
   </section>

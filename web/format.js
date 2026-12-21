@@ -100,3 +100,52 @@ export function dayCSV(day, scans) {
   return rows.map((r) => r.map(csvCell).join(",")).join("\r\n") + "\r\n";
 }
 
+
+// Only the current photo is decoded. Advance after a successful save.
+export class PhotoBatch {
+  constructor(files, day = null) {
+    this.day = day;
+    this.queue = [];
+    this.seen = new Set();
+    this.append(files);
+    this.saved = 0;
+  }
+  append(files) {
+    for (const f of files) {
+      this.seen.add(this.key(f));
+      this.queue.push(f);
+    }
+  }
+  key(f) { return JSON.stringify([f.name, f.size, f.lastModified]); }
+  likelyRepeat(files) {
+    const keys = new Set(this.seen);
+    for (const file of files) {
+      const key = this.key(file);
+      if (keys.has(key)) return true;
+      keys.add(key);
+    }
+    return false;
+  }
+  get current() { return this.queue[0]; }
+  get remaining() { return Math.max(0, this.queue.length - 1); }
+  advance(day) {
+    if (day) { this.day = day; this.saved++; }
+    this.queue.shift();
+    return this.current;
+  }
+  applyDate(result) {
+    if (!this.day) return;
+    const previous = result.date;
+    result.date = {value:this.day, source:"batch", raw:previous?.raw || "", alternatives:[]};
+    result.warnings = result.warnings.filter(w => w.code !== "no_date");
+    if (previous?.source?.startsWith("page") && previous.value !== this.day) {
+      result.warnings.push({code:"batch_date", severity:"warn",
+        message:"This photo reads " + previous.value + ". Check the shared date before saving."});
+    }
+  }
+}
+
+export function cashBalance(input, total) {
+  const cash = moneyInput(input);
+  return cash === null ? null : roundMoney(cash - total);
+}
