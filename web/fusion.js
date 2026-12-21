@@ -103,7 +103,7 @@ function offer(alts, amount, reason) {
 export function mergeResults(a, b) {
   const nPhoto = (a.stats?.photos || 1) + 1;
   const ordered = (r) => [...r.entries].filter((e) => e.status !== "added").sort((x, y) => x.column - y.column || x.row - y.row);
-  if (!!a.spread !== !!b.spread) throw new Error("Photograph the same number of pages for a double-check.");
+  if (!!a.spread !== !!b.spread || (a.spread?.mode || "both") !== (b.spread?.mode || "both")) throw new Error("Photograph the same number of pages for a double-check.");
   const pairs = a.spread ? ["left", "right"].flatMap(side =>
     alignLines(ordered(a).filter(e => e.side === side), ordered(b).filter(e => e.side === side))
   ) : alignLines(ordered(a), ordered(b));
@@ -193,10 +193,15 @@ export function mergeResults(a, b) {
 // Two adjacent pages are separate sales, even when their text and prices match.
 // Keep one photograph for storage and move all right-side crops into its coordinates.
 export function joinSpread(left, right, split) {
+  if (!left && !right) throw new Error("Select at least one column.");
+  const mode = !left ? "right" : !right ? "left" : "both";
+  const blank = {entries:[], specials:[], warnings:[], total:0};
+  left ??= blank;
+  right ??= blank;
   const pageDate = d => d?.source?.startsWith("page");
   const date = pageDate(left.date) ? left.date : pageDate(right.date) ? right.date : left.date || right.date;
   const conflict = pageDate(left.date) && pageDate(right.date) && left.date.value !== right.date.value;
-  const offset = Math.max(1, ...left.entries.concat(left.specials).map(e => e.column));
+  const offset = mode === "right" ? 0 : Math.max(1, ...left.entries.concat(left.specials).map(e => e.column));
   const move = (e, side) => {
     const dx = side === "right" ? split : 0;
     const column = e.column + (side === "right" ? offset : 0);
@@ -208,15 +213,16 @@ export function joinSpread(left, right, split) {
   const entries = combine("entries");
   const warnings = [];
   for (const [name, r] of [["Left",left],["Right",right]]) {
+    if (r === blank) continue;
     if (!r.entries.length) warnings.push({code:"empty_side", severity:"warn", message:name + " page has no detected sales. Check the fold and retake if needed."});
     for (const w of r.warnings) {
-      if (w.code === "no_date" && (pageDate(date) || name === "Right")) continue;
+      if (w.code === "no_date" && (pageDate(date) || (name === "Right" && mode === "both"))) continue;
       warnings.push({...w, message:name + " page: " + w.message});
     }
   }
   if (conflict) warnings.push({code:"spread_date", severity:"warn",
     message:"Dates differ (" + left.date.value + " and " + right.date.value + "). Check the date before saving both pages together."});
-  return {spread:{split,rightStart:offset + 1}, date, warnings, entries, specials:combine("specials"),
+  return {spread:{split,mode,rightStart:offset + 1}, date, warnings, entries, specials:combine("specials"),
     total:Math.round((left.total + right.total)*100)/100,
     stats:{lines:entries.length,to_check:entries.filter(e => e.status === "check").length}};
 }

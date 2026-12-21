@@ -79,12 +79,22 @@
       <label id="sharedDateLabel">Sales date<input type="date" id="sharedDate"></label>
       <p id="separateHint" class="small muted" hidden>Each photo will use its own date. Check it before saving.</p>
     </div>
-    <label class="spreadChoice"><input id="twoPages" type="checkbox"> Two facing pages in each photo</label>
+    <nav id="photoTabs" aria-label="Choose photo to edit" hidden></nav>
+    <div id="layoutOptions" role="group" aria-label="Area to scan">
+      <button data-layout="full" aria-pressed="true">Whole photo</button>
+      <button data-layout="both" aria-pressed="false">Left + right</button>
+      <button data-layout="left" aria-pressed="false">Left only</button>
+      <button data-layout="right" aria-pressed="false">Right only</button>
+    </div>
     <canvas id="preview" class="preview"></canvas>
     <div id="foldControls" hidden>
-      <label for="fold">Move the line to the fold between the pages</label>
-      <input id="fold" type="range" min="30" max="70" value="50" step="0.5">
-      <p class="muted small">Both pages share one date. A single page with two columns can stay in one-page mode.</p>
+      <label for="fold">Drag the divider or use the slider. Shaded areas are skipped.</label>
+      <input id="fold" type="range" min="10" max="90" value="50" step="0.5">
+    </div>
+    <button class="btn outline" id="nextLayout" hidden>Set up next photo</button>
+    <div id="readAllBox" hidden>
+      <button class="btn primary" id="readAllBtn">Scan all photos</button>
+      <p class="small muted" id="readAllHint"></p>
     </div>
     <div id="batchControls">
       <p id="batchStatus" aria-live="polite"></p>
@@ -92,12 +102,8 @@
         <label class="btn outline">+ Camera<input type="file" accept="image/*" capture="environment" class="file" id="moreCamera"></label>
         <label class="btn outline">+ Gallery<input type="file" accept="image/*" multiple class="file" id="moreGallery"></label>
       </div>
-      <p class="small muted">Add separate pages for the same day. Avoid overlapping photos. Review and save each photo in order.</p>
+      <p class="small muted">Add separate photos without overlapping sales. Pick a layout for each one above.</p>
       <button class="btn link" id="skipPhoto" hidden>Skip this photo</button>
-    </div>
-    <div id="readAllBox" hidden>
-      <button class="btn primary" id="readAllBtn">Read all photos</button>
-      <p class="small muted" id="readAllHint"></p>
     </div>
     <ul class="checks" aria-live="polite" id="checks"></ul>
     <div class="row2">

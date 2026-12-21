@@ -4,7 +4,7 @@
 import { createOCR, cropAmount, pixelsOf, pageLighting, possibleStrike } from "./ocr.js";
 import { analyse, readingSpots, PriceBook } from "./engine.js";
 import { mergeResults, joinSpread } from "./fusion.js";
-import { photoOrder, photoSummary, PhotoBatch, cashBalance, checkScan, roundMoney, excessive, moneyInput, dayCSV, verified, unreviewed } from "./format.js";
+import { pageCount, scanRegions, sideTotals, photoOrder, photoSummary, PhotoBatch, cashBalance, checkScan, roundMoney, excessive, moneyInput, dayCSV, verified, unreviewed } from "./format.js";
 
 const $ = (s) => document.querySelector(s);
 // Preferences are best-effort: a full or blocked localStorage must never stop a scan.
@@ -171,7 +171,7 @@ async function loadDays() {
     if (!s.confirmed) { drafts.push(s); continue; }
     const d = s.result.date.value;
     const r = (byDay[d] ||= { date: d, total: 0, pages: 0, unchecked: 0, ids: [] });
-    r.total += s.result.total; r.pages += s.result.spread ? 2 : 1; r.unchecked += unreviewed(s); r.ids.push(s.id);
+    r.total += s.result.total; r.pages += pageCount(s.result); r.unchecked += unreviewed(s); r.ids.push(s.id);
   }
   // drafts: pages read but not saved yet, newest first, so none get lost
   drafts.sort((a, b) => (a.created < b.created ? 1 : -1));
@@ -207,7 +207,7 @@ async function openDay(day, how = "push") {
   $("#dayTitle").textContent = fmtDate(day);
   $("#dayTotal").textContent = (sum.unchecked ? "Estimate " : "") + cedis(sum.total);
   $("#dayNote").textContent = scans.length + " photos / " + `${sum.pages} page${sum.pages > 1 ? "s" : ""}${sum.unchecked ? ` · ${sum.unchecked} not checked` : ""}`;
-  $("#dayPages").innerHTML = scans.map((s, i) => `<li><button data-act="openscan" data-id="${esc(s.id)}"><span>Scan ${i + 1}${s.result.spread ? " (2 pages)" : ""} · ${s.result.entries.length} lines<small>${unreviewed(s) ? `<b class="st-check">Unverified ${unreviewed(s)}</b>` : '<b class="st-ok">Checked</b>'}</small></span>
+  $("#dayPages").innerHTML = scans.map((s, i) => `<li><button data-act="openscan" data-id="${esc(s.id)}"><span>Scan ${i + 1}${pageCount(s.result) === 2 ? " (2 sides)" : ""} · ${s.result.entries.length} lines<small>${unreviewed(s) ? `<b class="st-check">Unverified ${unreviewed(s)}</b>` : '<b class="st-ok">Checked</b>'}</small></span>
       <span>${cedis(s.result.total)}</span></button></li>`).join("");
   setCsvLink($("#dayCsvLink"), day, scans);
   show("day", how, { day });
@@ -219,10 +219,54 @@ $("#scanBtn").addEventListener("click", (e) => {
 });
 // secondFor: the page a second photo is for (double-check), or null for a new page
 let secondFor = null;
-let batch = null;
+let batch = null, selectedPhoto = 0;
+let layout = {mode:"full",fold:50};
+const modes = {full:"Whole photo",both:"Left + right",left:"Left only",right:"Right only"};
+function showLayouts() {
+  const multiple = !secondFor && batch?.remaining && batch.sameDate;
+  const tabs = $("#photoTabs");
+  tabs.hidden = !multiple;
+  if (multiple) {
+    tabs.innerHTML = batch.layouts.map((l,i) =>
+      '<button data-photo="' + i + '" aria-current="' + (selectedPhoto === i) + '">Photo ' +
+      (batch.saved+i+1) + '<small>' + (l.viewed ? modes[l.mode] : "Set up") + '</small></button>').join("");
+  }
+  $("#nextLayout").hidden = !multiple || selectedPhoto === batch.queue.length-1;
+  if (multiple) $("#nextLayout").textContent = "Set up photo " + (batch.saved+selectedPhoto+2);
+  $("#readAllBox").hidden = !multiple;
+  $("#usePhotoBtn").hidden = !!multiple;
+  const unseen = multiple ? batch.layouts.findIndex((item,i) => i !== selectedPhoto && !item.viewed) : -1;
+  $("#readAllBtn").hidden = unseen >= 0;
+  $("#readAllBtn").textContent = "Scan all " + (batch?.queue.length || 1) + " photos";
+  if (unseen >= 0) {
+    $("#nextLayout").hidden = false;
+    $("#nextLayout").textContent = "Set up photo " + (batch.saved+unseen+1);
+  }
+  $("#readAllHint").textContent = unseen >= 0 ? "Check each photo before scanning them together." : "Tap a photo number to change its divider. Each photo keeps its own settings.";
+  for (const button of document.querySelectorAll("[data-layout]")) {
+    button.setAttribute("aria-pressed",String(button.dataset.layout === layout.mode));
+    button.disabled = !!secondFor && button.dataset.layout !== layout.mode;
+  }
+}
+$("#photoTabs").addEventListener("click", e => {
+  const button = e.target.closest("[data-photo]");
+  if (button && !busy) nextPhoto(Number(button.dataset.photo));
+});
+$("#nextLayout").addEventListener("click", () => {
+  const next = batch.layouts.findIndex((item,i) => i !== selectedPhoto && !item.viewed);
+  nextPhoto(next < 0 ? selectedPhoto+1 : next);
+});
+$("#layoutOptions").addEventListener("click", e => {
+  const button = e.target.closest("[data-layout]");
+  if (!button || secondFor || busy) return;
+  layout.mode = button.dataset.layout;
+  previewFold();
+  showLayouts();
+});
 $("#sameDate").addEventListener("change", () => {
   if (!batch) return;
   batch.sameDate = $("#sameDate").checked;
+  if (!batch.sameDate && selectedPhoto) { nextPhoto(); return; }
   updateBatch();
 });
 $("#sharedDate").addEventListener("change", () => {
@@ -243,21 +287,19 @@ function updateBatch() {
     $("#separateHint").hidden = batch.sameDate;
     $("#sharedDate").value = batch.day;
   }
-  $("#readAllBox").hidden = !!secondFor || !batch?.remaining || !batch.sameDate;
-  $("#readAllBtn").textContent = "Read all " + (batch?.queue.length || 1) + " photos";
-  $("#readAllHint").textContent = $("#twoPages").checked
-    ? "Use the same fold position for every photo. For different layouts, use one photo at a time."
-    : "Each image will be read as a separate page. You can review all the amounts before saving.";
+  showLayouts();
   $("#batchControls").hidden = !!secondFor;
   $("#skipPhoto").hidden = !batch?.remaining;
   if (!batch) return;
-  $("#batchStatus").textContent = "Photo " + (batch.saved + 1) + " of " + (batch.saved + batch.queue.length)
+  $("#batchStatus").textContent = "Photo " + (batch.saved + selectedPhoto + 1) + " of " + (batch.saved + batch.queue.length)
     + (batch.sameDate && batch.day ? " / " + fmtDate(batch.day) : " / Check the date on each photo");
 }
-function nextPhoto() {
-  $("#twoPages").checked = false;
-  $("#fold").value = 50;
-  reviewPhoto(batch.current);
+function nextPhoto(index = 0) {
+  if (!batch?.queue[index] || busy) return;
+  selectedPhoto = index;
+  layout = batch.layouts[index];
+  $("#fold").value = layout.fold;
+  reviewPhoto(batch.queue[index]);
 }
 for (const id of ["#cameraInput", "#galleryInput", "#introCameraInput", "#secondInput",
                   "#moreCamera", "#moreGallery", "#nextCamera", "#nextGallery", "#dayCamera", "#dayGallery"]) {
@@ -276,15 +318,15 @@ for (const id of ["#cameraInput", "#galleryInput", "#introCameraInput", "#second
       return;
     }
     if (id === "#cameraInput" && current() === "review") {
-      if (!secondFor && batch) { batch.queue[0] = files[0]; batch.seen.add(batch.key(files[0])); }
+      if (!secondFor && batch) { batch.queue[selectedPhoto] = files[0]; batch.seen.add(batch.key(files[0])); }
       reviewPhoto(files[0]);
       return;
     }
     if (id === "#secondInput") {
       if (!scan) return;
       secondFor = scan.id;
-      $("#twoPages").checked = !!scan.result.spread;
-      $("#fold").value = 50;
+      layout = {mode:scan.result.spread ? scan.result.spread.mode || "both" : "full", fold:scan.result.spread?.fold || 50};
+      $("#fold").value = layout.fold;
       reviewPhoto(files[0]);
       return;
     }
@@ -296,8 +338,9 @@ for (const id of ["#cameraInput", "#galleryInput", "#introCameraInput", "#second
 }
 $("#skipPhoto").addEventListener("click", () => {
   if (batch?.remaining && !busy && confirm("Skip this photo without adding its sales?")) {
-    batch.advance();
-    nextPhoto();
+    batch.queue.splice(selectedPhoto,1);
+    batch.layouts.splice(selectedPhoto,1);
+    nextPhoto(Math.min(selectedPhoto,batch.queue.length-1));
   }
 });
 
@@ -305,21 +348,44 @@ $("#skipPhoto").addEventListener("click", () => {
 let pending = null, pendingQuality = null, pendingPage = null, pendingFailed = false;
 
 function previewFold() {
-  const both = $("#twoPages").checked;
+  const both = layout.mode !== "full";
+  $("#preview").classList.toggle("divided",both);
   $("#foldControls").hidden = !both;
   if (!pendingPage) return;
   const canvas = $("#preview"), ctx = canvas.getContext("2d");
   ctx.drawImage(pendingPage, 0, 0, canvas.width, canvas.height);
   if (both) {
-    const x = canvas.width * Number($("#fold").value) / 100;
+    const x = canvas.width * layout.fold / 100;
+    ctx.fillStyle = "rgba(20,16,22,0.66)";
+    if (layout.mode === "left") ctx.fillRect(x,0,canvas.width-x,canvas.height);
+    if (layout.mode === "right") ctx.fillRect(0,0,x,canvas.height);
     ctx.fillStyle = "white";
     ctx.fillRect(x-4, 0, 8, canvas.height);
     ctx.fillStyle = "#811f3b";
     ctx.fillRect(x-2, 0, 4, canvas.height);
   }
 }
-$("#twoPages").addEventListener("change", () => { previewFold(); updateBatch(); });
-$("#fold").addEventListener("input", previewFold);
+$("#fold").addEventListener("input", () => {
+  layout.fold = Number($("#fold").value);
+  previewFold();
+});
+function dragFold(e) {
+  if (!pendingPage || layout.mode === "full") return;
+  const canvas = $("#preview"), rect = canvas.getBoundingClientRect();
+  const width = Math.min(rect.width,rect.height * canvas.width / canvas.height);
+  const fraction = (e.clientX - rect.left - (rect.width-width)/2) / width;
+  layout.fold = Math.max(10,Math.min(90,Math.round(200*fraction)/2));
+  $("#fold").value = layout.fold;
+  previewFold();
+}
+$("#preview").addEventListener("pointerdown", e => {
+  if (layout.mode === "full") return;
+  e.target.setPointerCapture(e.pointerId);
+  dragFold(e);
+});
+$("#preview").addEventListener("pointermove", e => {
+  if (e.target.hasPointerCapture(e.pointerId)) dragFold(e);
+});
 
 async function preparePage(file) {
     // the page image, at most 3000 px (same as the laptop version); decoded once and
@@ -337,11 +403,11 @@ async function reviewPhoto(file) {
   if (busy) { toast("Still reading the last page. Please wait.", 3000); return; }
   updateBatch();
   pending = file; pendingQuality = null; pendingPage = null; pendingFailed = false;
-  $("#twoPages").disabled = !!secondFor;
+  $("#preview").width = 1; $("#preview").height = 1;
   previewFold();
   // the intro (first run) is replaced too: Back from here goes to the start
   show("review", ["review", "intro", "results"].includes(current()) ? "replace" : "push");
-  $("#reviewTitle").textContent = secondFor ? "Check the second photo" : "Check the photo";
+  $("#reviewTitle").textContent = secondFor ? "Check the second photo" : batch?.remaining ? "Set up photo " + (batch.saved + selectedPhoto + 1) : "Check the photo";
   $("#checks").innerHTML = "<li class='muted'>Checking…</li>";
   warmUp().catch(() => {});                   // start loading the reader in the background
   try {
@@ -365,7 +431,7 @@ async function reviewPhoto(file) {
     $("#retakeBtn").className = bad ? "btn primary" : "btn outline";
     $("#usePhotoBtn").className = bad ? "btn outline" : "btn primary";
     $("#usePhotoBtn").textContent = bad ? "Use anyway →" : "Use photo →";
-    pendingQuality = q; pendingPage = page; previewFold();   // only now is the photo ready to read
+    pendingQuality = q; pendingPage = page; layout.viewed = true; showLayouts(); previewFold();   // only now is the photo ready to read
   } catch (e) {
     if (pending !== file) return;
     pendingFailed = true;
@@ -400,8 +466,7 @@ $("#usePhotoBtn").addEventListener("click", () => {
   if (!pending) { show("start", "replace"); return; }
   if (!pendingPage) { toast(pendingFailed ? "This photo could not be opened. Take it again." : "Still opening the photo…"); return; }
   if (!secondFor && batch?.askDate && batch.sameDate && !batch.day) { toast("Select a sales date first."); return; }
-  const split = $("#twoPages").checked ? Math.round(pendingPage.width * Number($("#fold").value) / 100) : 0;
-  readPhoto(pending, pendingQuality, pendingPage, secondFor, split);
+  readPhoto(pending, pendingQuality, pendingPage, secondFor, {...layout});
   secondFor = null;
 });
 
@@ -529,7 +594,14 @@ $("#readAllBtn").addEventListener("click", async () => {
   if (!batch?.remaining || busy || secondFor) return;
   if (!pendingPage || !batch.day) { toast("Check the photo and select the sales date."); return; }
   const group = batch;
-  const ratio = $("#twoPages").checked ? Number($("#fold").value) / 100 : 0;
+  const unseen = group.layouts.flatMap((l,i) => l.viewed ? [] : [i]);
+  if (unseen.length) {
+    nextPhoto(unseen[0]);
+    toast("Check this photo's layout, then tap Scan all.",3000);
+    return;
+  }
+  const previewIndex = selectedPhoto;
+  const preview = pendingPage, previewQuality = pendingQuality;
   group.drafts = [];
   busy = true;
   show("reading", "replace");
@@ -537,10 +609,10 @@ $("#readAllBtn").addEventListener("click", async () => {
     for (const [i, file] of group.queue.entries()) {
       if (current() !== "reading" || batch !== group) break;
       $("#readingTitle").textContent = "Reading photo " + (i+1) + " of " + group.queue.length;
-      const {page,W,H} = i ? await preparePage(file) : {page:pendingPage};
+      const {page,W,H} = i !== previewIndex ? await preparePage(file) : {page:preview};
       if (current() !== "reading" || batch !== group) break;
-      const q = i ? {...quality(page), W,H} : pendingQuality;
-      const draft = await readPhoto(file,q,page,null,Math.round(page.width * ratio),group);
+      const q = i !== previewIndex ? {...quality(page), W,H} : previewQuality;
+      const draft = await readPhoto(file,q,page,null,group.layouts[i],group);
       group.drafts.push(draft);
     }
   } catch (err) {
@@ -555,7 +627,7 @@ $("#readAllBtn").addEventListener("click", async () => {
   await openResults(group.drafts[0],"replace");
 });
 
-async function readPhoto(file, q, page, into = null, split = 0, group = null) {
+async function readPhoto(file, q, page, into = null, setup = {mode:"full",fold:50}, group = null) {
   if (!group && busy) { show("reading", "replace"); return; }
   if (!group) $("#readingTitle").textContent = "Reading the page...";
   busy = true;
@@ -578,8 +650,9 @@ async function readPhoto(file, q, page, into = null, split = 0, group = null) {
     const t0 = performance.now();
     const takenAt = file.lastModified ? new Date(file.lastModified) : new Date();
     const book = await priceBook(into);
+    const regions = scanRegions(page.width,setup);
     async function readSide(page, index) {
-      const res = await ocr.read(page, (stage, p) => { setStage(stage); bump(0.2 + (index + p) * 0.75 / (split ? 2 : 1)); }, { twice: true });
+      const res = await ocr.read(page, (stage, p) => { setStage(stage); bump(0.2 + (index + p) * 0.75 / regions.length); }, { twice: true });
       // second opinion on every amount (and on lines where none was found) from our own amount reader
       let second = null;
       if (ocr.hasAmountReader) {
@@ -603,19 +676,20 @@ async function readPhoto(file, q, page, into = null, split = 0, group = null) {
       return result;
     }
     let result;
-    if (split) {
-      // Sequential inference limits memory use on phones.
-      const side = canvasOf(split, page.height);
-      const halves = [];
+    if (setup.mode !== "full") {
+      const split = Math.round(page.width * setup.fold / 100);
+      const side = canvasOf(regions[0].width, page.height);
+      const halves = {};
       try {
-        for (const [index, x, width] of [[0, 0, split], [1, split, page.width - split]]) {
-          $("#readingNote").textContent = index ? "Reading the right page (2 of 2)" : "Reading the left page (1 of 2)";
-          side.width = width;
-          side.getContext("2d").drawImage(page, x, 0, width, page.height, 0, 0, width, page.height);
-          halves.push(await readSide(side, index));
+        for (const [index,region] of regions.entries()) {
+          $("#readingNote").textContent = "Reading " + region.side + " column";
+          side.width = region.width;
+          side.getContext("2d").drawImage(page, region.x, 0, region.width, page.height, 0, 0, region.width, page.height);
+          halves[region.side] = await readSide(side, index);
         }
       } finally { side.width = side.height = 1; }
-      result = joinSpread(halves[0], halves[1], split);
+      result = joinSpread(halves.left, halves.right, split);
+      result.spread.fold = setup.fold;
     } else result = await readSide(page, 0);
     setStage("totals");
     result.warnings = [...qualityWarnings(q), ...result.warnings];
@@ -743,8 +817,13 @@ function listPhotos(target, sum, activeId, waiting = 0) {
   const label = partial ? "Partial day total" : sum.unchecked || sum.photos.some(s => !s.confirmed) ? "Day estimate" : "Day total";
   const lines = sum.photos.map((s, i) => {
     const state = s.id === activeId ? "reviewing" : s.confirmed ? "saved" : "to review";
-    return "<div><span>Photo " + (i+1) + " / " + state + (s.result.spread ? " (2 pages)" : "") +
-      "</span><span>" + cedis(s.result.total) + "</span></div>";
+    const sides = sideTotals(s.result).map(part => {
+      const name = part.side === "left" ? "Left" : part.side === "right" ? "Right" : "Added";
+      return name + " " + (part.skipped ? "skipped" : cedis(part.total));
+    });
+    return "<div><span>Photo " + (i+1) + " / " + state + (pageCount(s.result) === 2 ? " (2 sides)" : "") +
+      "</span><span>" + cedis(s.result.total) + "</span></div>" +
+      (sides.length ? '<div class="sides">' + sides.join(" / ") + "</div>" : "");
   });
   target.innerHTML = lines.join("") + "<div><strong>" + label + "</strong><strong>" + cedis(sum.total) + "</strong></div>";
 }
@@ -811,16 +890,14 @@ function render() {
   const summary = $("#spreadSummary");
   summary.hidden = !r.spread;
   if (r.spread) {
-    summary.innerHTML = [["left","Left page"],["right","Right page"],[undefined,"Added by hand"]].map(([side,label]) => {
-      const rows = r.entries.filter(e => e.side === side && e.status !== "excluded");
-      if (!side && !rows.length) return "";
-      const counted = rows.filter(e => e.amount != null);
-      const sub = counted.reduce((total,e) => total + e.amount, 0);
-      return "<div><span>" + label + " (" + counted.length + " counted)</span><span>" + cedis(sub) + "</span></div>";
+    summary.innerHTML = sideTotals(r).map(part => {
+      const label = part.side === "left" ? "Left column" : part.side === "right" ? "Right column" : "Added by hand";
+      return "<div><span>" + label + "</span><span>" + (part.skipped ? "Skipped" :
+        part.count + " counted / " + cedis(part.total)) + "</span></div>";
     }).join("");
   }
-  $("#deleteBtn").textContent = r.spread ? "Delete both pages" : "Delete this page";
-  $("#secondLabel").textContent = r.spread ? "Double-check both pages in one photo" : (r.stats.photos || 1) > 1 ? "Add another photo of this page" : "Double-check with a second photo";
+  $("#deleteBtn").textContent = r.spread ? "Delete this photo" : "Delete this page";
+  $("#secondLabel").textContent = r.spread ? "Double-check this photo" : (r.stats.photos || 1) > 1 ? "Add another photo of this page" : "Double-check with a second photo";
   renderCheck(); renderAll(); updateCash(); fillCrops();
 }
 
@@ -1029,7 +1106,7 @@ $("#cashInput").addEventListener("input", updateCash);
 // ---- Delete a page (a bad photo, or one scanned twice)
 $("#deleteBtn").addEventListener("click", async () => {
   const s = scan;
-  if (!s || s.deleting || !confirm(s.result.spread ? "Delete both pages and their shared photo from this phone?" : "Delete this page and its photo from this phone?")) return;
+  if (!s || s.deleting || !confirm(s.result.spread ? "Delete all sales in this photo and the photo itself?" : "Delete this page and its photo from this phone?")) return;
   s.deleting = true;                          // no more edits to this page
   const gen = navGen;
   try { await serial(() => deleteScan(s.id)); } catch (e) { s.deleting = false; toast("Could not delete: " + e.message, 4000); return; }

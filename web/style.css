@@ -172,7 +172,7 @@ input { display:block; width:100%; min-height:48px; background:white; border:1px
 .double p { margin:6px 2px 0 }
 
 .spreadChoice { display:flex; gap:12px; align-items:center; min-height:54px; font-weight:700 }
-#twoPages,#sameDate { flex-shrink:0; width:24px; height:24px; min-height:0; margin:0; accent-color:var(--red) }
+#sameDate { flex-shrink:0; width:24px; height:24px; min-height:0; margin:0; accent-color:var(--red) }
 #foldControls { padding-top:12px }
 #fold { accent-color:var(--red); padding:0; margin:0; background:transparent; border:none }
 #spreadSummary { padding:10px 0; font-weight:700; border-bottom:var(--rule) }
@@ -182,3 +182,12 @@ input { display:block; width:100%; min-height:48px; background:white; border:1px
 .photoTotals div { display:flex; gap:8px; justify-content:space-between; padding:5px 0 }
 .photoTotals strong { color:var(--red) }
 #batchNote { font-weight:700; margin:10px 0 }
+
+#photoTabs { display:flex; flex-wrap:wrap; gap:6px; margin:10px 0 }
+#photoTabs button,#layoutOptions button { background:transparent; border:1px solid var(--muted); min-height:44px; padding:6px 8px; font-weight:650 }
+#photoTabs button { flex:1 0 90px }
+#photoTabs small { display:block; font-weight:400 }
+#layoutOptions { display:grid; grid-template-columns:repeat(2,1fr); gap:6px; margin:10px 0 }
+#photoTabs [aria-current="true"],#layoutOptions [aria-pressed="true"] { background:var(--red); color:white; border-color:var(--red) }
+#preview.divided { touch-action:pan-y; cursor:ew-resize }
+.photoTotals .sides { font-size:14px; padding:0 0 8px; color:var(--muted) }

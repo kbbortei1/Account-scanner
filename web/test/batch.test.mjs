@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { photoSummary, PhotoBatch, cashBalance, dayCSV } from "../format.js";
+import { joinSpread } from "../fusion.js";
+import { scanRegions, sideTotals, photoSummary, PhotoBatch, cashBalance, dayCSV } from "../format.js";
 
 const photo = name => ({name, size:5000, lastModified:100});
 test("mix gallery and camera for one day with a skipped image", () => {
@@ -65,4 +66,39 @@ test("two photos are counted once through correction, confirmation and CSV", () 
   assert.equal(updated.photos.length,2);
   assert.match(dayCSV("2026-12-21",updated.photos),/TOTAL,,6[.]50/);
   assert.equal(photoSummary(updated.photos).total,6.5);
+});
+
+test("independent dividers and a skipped right side produce three readings", () => {
+  const b = new PhotoBatch([photo("one"), photo("two")]);
+  Object.assign(b.layouts[0], {mode:"both",fold:42});
+  Object.assign(b.layouts[1], {mode:"left",fold:61});
+  assert.deepEqual(scanRegions(1000,b.layouts[0]), [
+    {side:"left",x:0,width:420}, {side:"right",x:420,width:580}]);
+  assert.deepEqual(scanRegions(1200,b.layouts[1]), [{side:"left",x:0,width:732}]);
+  const half = amount => ({entries:[{column:1,row:1,amount,status:"ok",item:"Milk",reasons:[]}],
+    warnings:[],specials:[],date:{source:"page",value:"2026-12-21"},total:amount});
+  const first = joinSpread(half(4),half(1.5),420);
+  const second = joinSpread(half(3),null,732);
+  assert.equal(second.warnings.length,0);
+  assert.equal(sideTotals(second)[1].skipped,true);
+  assert.equal(sideTotals(first)[1].total,1.5);
+  const sum = photoSummary([{id:"1",result:first},{id:"2",result:second}]);
+  assert.equal(sum.total,8.5);
+  assert.equal(sum.pages,3);
+  assert.match(dayCSV("2026-12-21",sum.photos),/TOTAL,,8[.]50/);
+  const rows = dayCSV("2026-12-21",sum.photos).trim().split("\r\n");
+  assert.deepEqual(rows.slice(1,4).map(row => row.split(",").slice(-2)), [["1","left"],["1","right"],["2","left"]]);
+  b.advance("2026-12-21");
+  assert.equal(b.layouts[0].fold,61);
+});
+
+test("right only preserves original image coordinates and a missing-date warning", () => {
+  const [region] = scanRegions(1000,{mode:"right",fold:57});
+  assert.equal(region.width,430);
+  const right = {entries:[{column:1,row:1,bbox:[10,10,100,100]}],specials:[],total:1,
+    date:{source:"photo",value:"2026-12-21"},warnings:[{code:"no_date",message:"Check date"}]};
+  const result = joinSpread(null,right,region.x);
+  assert.deepEqual(result.entries[0].bbox,[580,10,670,100]);
+  assert.equal(result.warnings[0].code,"no_date");
+  assert.equal(result.entries[0].column,1);
 });

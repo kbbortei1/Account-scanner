@@ -85,18 +85,41 @@ export function checkScan(scan) {
   return scan;
 }
 
+export function pageCount(result) {
+  return result.spread && !["left","right"].includes(result.spread.mode) ? 2 : 1;
+}
+
+export function scanRegions(width, {mode,fold}) {
+  const cut = Math.round(width * fold / 100);
+  if (mode === "full") return [{side:"full", x:0, width}];
+  const regions = [{side:"left", x:0, width:cut}, {side:"right", x:cut, width:width-cut}];
+  return regions.filter(r => mode === "both" || mode === r.side);
+}
+
+export function sideTotals(result) {
+  if (!result.spread) return [];
+  const mode = result.spread.mode || "both";
+  return ["left","right",undefined].flatMap(side => {
+    const rows = result.entries.filter(e => e.side === side && e.status !== "excluded");
+    if (!side && !rows.length) return [];
+    const counted = rows.filter(e => e.amount != null);
+    return [{side, skipped:!!side && mode !== "both" && mode !== side,
+      count:counted.length, total:counted.reduce((n,e) => n + Math.round(e.amount*100),0)/100}];
+  });
+}
+
 export function dayCSV(day, scans) {
-  const rows = [["date", "page", "column", "row", "item", "qty", "amount", "status", "ocr_reading", "flag_reason"]];
+  const rows = [["date", "page", "column", "row", "item", "qty", "amount", "status", "ocr_reading", "flag_reason", "photo", "side"]];
   let total = 0;
   let page = 1;
-  scans.forEach(s => {
+  scans.forEach((s, index) => {
     for (const e of s.result.entries) {
       if (e.status !== "excluded" && e.amount != null) total += e.amount;
-      rows.push([day, page + (e.side === "right" ? 1 : 0), e.column, e.row, e.item, e.qty ?? "", e.amount == null ? "" : e.amount.toFixed(2), e.status === "ok" && !verified(e) ? "auto-read" : e.status, e.raw_amount ?? "", e.reasons.join("; ")]);
+      rows.push([day, page + (e.side === "right" ? pageCount(s.result)-1 : 0), e.column, e.row, e.item, e.qty ?? "", e.amount == null ? "" : e.amount.toFixed(2), e.status === "ok" && !verified(e) ? "auto-read" : e.status, e.raw_amount ?? "", e.reasons.join("; "), index + 1, e.side || (e.status === "added" ? "manual" : "whole")]);
     }
-    page += s.result.spread ? 2 : 1;
+    page += pageCount(s.result);
   });
-  rows.push([day, "", "", "", "TOTAL", "", total.toFixed(2), scans.some(unreviewed) ? "estimate" : "verified", "", ""]);
+  rows.push([day, "", "", "", "TOTAL", "", total.toFixed(2), scans.some(unreviewed) ? "estimate" : "verified", "", "", "", ""]);
   return rows.map((r) => r.map(csvCell).join(",")).join("\r\n") + "\r\n";
 }
 
@@ -107,6 +130,7 @@ export class PhotoBatch {
     this.sameDate = true;
     this.day = day;
     this.queue = [];
+    this.layouts = [];
     this.seen = new Set();
     this.append(files);
     this.saved = 0;
@@ -115,6 +139,7 @@ export class PhotoBatch {
     for (const f of files) {
       this.seen.add(this.key(f));
       this.queue.push(f);
+      this.layouts.push({mode:"full", fold:50, viewed:false});
     }
   }
   key(f) { return JSON.stringify([f.name, f.size, f.lastModified]); }
@@ -132,6 +157,7 @@ export class PhotoBatch {
   advance(day) {
     if (day) { this.day = this.sameDate ? day : null; this.saved++; }
     this.queue.shift();
+    this.layouts.shift();
     return this.current;
   }
   applyDate(result) {
@@ -164,7 +190,7 @@ export function photoSummary(scans, current = null) {
   const photos = [...unique.values()].sort(photoOrder);
   const cents = photos.reduce((n,s) => n + Math.round(s.result.total * 100), 0);
   return {photos, total:cents / 100,
-    pages: photos.reduce((n,s) => n + (s.result.spread ? 2 : 1), 0),
+    pages: photos.reduce((n,s) => n + (pageCount(s.result)), 0),
     unchecked: photos.reduce((n,s) => n + unreviewed(s), 0),
     missing: photos.reduce((n,s) => n + s.result.entries.filter(e => e.status !== "excluded" && e.amount == null).length, 0)};
 }
