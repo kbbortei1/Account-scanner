@@ -1032,6 +1032,7 @@ export function buildLayout(tokensIn, width, height) {
     }
     if (/^b\s*\/\s*f$/i.test(name)) special = "brought_forward";
     const ln = new Line(name, line.qty, line.amountRaw, line.dash, toks, amountTok, { special });
+    ln.priceSource = line.amountToken;
     ln.qtyGuess = line.qtyGuess;
     if (ln.amountRaw !== null) ln.amountQuad = amountQuad(ln);
     else if (!special) ln.lookQuad = lookQuad(ln, lookFrom, geo, edges, width, height);
@@ -1045,6 +1046,7 @@ export function buildLayout(tokensIn, width, height) {
       return;
     }
     const ln = new Line("", a.qty, a.amountRaw, a.dashBeforeAmount, [a.token], null, { orphan: true });
+    ln.priceSource = a.token;
     ln.amountQuad = amountQuad(ln);
     lines.push(ln);
   });
@@ -1078,7 +1080,7 @@ function secondValue(second) {
 
 /** The line's amount as the second reading of its text gives it (read twice), or null. */
 function readAgain(line) {
-  const t = line.amountToken;
+  const t = line.priceSource ?? line.amountToken;
   if (!t || t.alt == null) return null;
   const f = parseFragmentRaw(new Token(t.alt, t.score, t.quad));
   const r = f.amountRaw ? parseAmount(f.amountRaw) : null;
@@ -1327,7 +1329,7 @@ export function readingSpots(tokens, width, height) {
  * tokens: [{text, score, quad: [[x, y] x4]}]; takenAt: Date or null; book: PriceBook (or its JSON) or null.
  * Returns the same object as Python's analyse(...).to_dict().
  */
-export function analyse(tokens, width, height, { takenAt = null, book = null, second = null } = {}) {
+export function analyse(tokens, width, height, { takenAt = null, book = null, second = null, evidence = null } = {}) {
   if (book != null && !(book instanceof PriceBook)) book = PriceBook.fromJSON(book);
   const layout = buildLayout(tokens, width, height);
   const lines = [...layout.lines];
@@ -1358,8 +1360,25 @@ export function analyse(tokens, width, height, { takenAt = null, book = null, se
   const entries = [];
   const specials = [];
   const sortedLines = [...lines].sort((a, b) => a.column - b.column || a.row - b.row);
+  // A faint opening bracket can look like a vertical stroke. Only interpret
+  // digit-like letters as a possible quantity beside another bulk sale.
+  for (const l of sortedLines) {
+    if (l.special || l.qty != null || !l.dashBeforeAmount || !/^\d{3,4}$/.test(l.amountRaw)) continue;
+    const tail = /\s[ilI|]([0-9sSoOdD]{2,3})$/.exec(l.item);
+    if (!tail) continue;
+    const qty = Number(digitish(tail[1]));
+    const unit = Number(l.amountRaw) / qty;
+    if (!(qty >= 10 && unit >= MIN_UNIT_PRICE && unit <= MAX_UNIT_PRICE)) continue;
+    const nearby = sortedLines.some(n => n.column === l.column && Math.abs(n.row-l.row) === 1
+      && !n.special && !n.qtyGuess && n.qty >= 10 && n.dashBeforeAmount && /^\d{3,4}$/.test(n.amountRaw));
+    if (!nearby) continue;
+    l.qty = qty;
+    l.qtyGuess = true;
+    l.item = l.item.slice(0,tail.index);
+  }
   for (const l of sortedLines) {
     let [amount, alts, status, reasons, conf] = choose(l, pageBook, seconds.get(l), taught.get(l) ?? null, book);
+    if (l.qtyGuess && l.qty >= 10) reasons.unshift("Possible bulk quantity read from unclear marks. Confirm the quantity and total.");
     if (l.orphan) {
       status = "check";
       reasons = ["amount with no item name next to it", ...reasons];
@@ -1370,6 +1389,7 @@ export function analyse(tokens, width, height, { takenAt = null, book = null, se
       reasons, confidence: conf, bbox: l.bbox, special: l.special,
       spot: l.amountQuad || l.lookQuad || null,   // where the amount is (or should be); used for training exports
     };
+    evidence?.set(e, seconds.get(l));
     (l.special ? specials : entries).push(e);
   }
 

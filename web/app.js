@@ -2,6 +2,7 @@
 // The photo is read in the browser (ocr.js + engine.js); saved days and the price
 // book live in this browser's storage. Nothing is uploaded anywhere.
 import { createOCR, cropAmount, pixelsOf, pageLighting, possibleStrike } from "./ocr.js";
+import { verifyPage } from "./verify.js";
 import { analyse, readingSpots, PriceBook } from "./engine.js";
 import { mergeResults, joinSpread } from "./fusion.js";
 import { pageCount, scanRegions, sideTotals, photoOrder, photoSummary, PhotoBatch, cashBalance, checkScan, roundMoney, excessive, moneyInput, dayCSV, verified, unreviewed } from "./format.js";
@@ -659,7 +660,13 @@ async function readPhoto(file, q, page, into = null, setup = {mode:"full",fold:5
         try { second = await ocr.readAmounts(page, readingSpots(res.tokens, res.width, res.height)); }
         catch (e) { console.warn("amount reader failed; using the first reading only", e); }
       }
-      const result = analyse(res.tokens, res.width, res.height, { takenAt, book, second });
+      const evidence = new Map();
+      const result = analyse(res.tokens, res.width, res.height, { takenAt, book, second, evidence });
+      try { await verifyPage(ocr, page, result, evidence); }
+      catch (err) {
+        console.warn("Close-up check failed", err);
+        result.warnings.push({code:"verification", severity:"warn", message:"Extra figure checks were unavailable. Check the photo for missed lines."});
+      }
       try {
         const ctx = page.getContext("2d");
         for (const e of result.entries) {

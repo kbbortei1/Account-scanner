@@ -236,7 +236,15 @@ export async function createOCR({ base = "./", onProgress = () => {}, preferGPU 
     return results;
   }
 
-  return { read, readAmounts, setAmountModel, get hasAmountReader() { return !!amount; }, get amountReader() { return amountKind; }, get backend() { return useGPU ? "webgpu" : "wasm"; } };
+  async function readDetails(source, quads) {
+    if (!quads.length) return [];
+    const { width, height } = source;
+    const rgba = source.getContext("2d").getImageData(0, 0, width, height).data;
+    return recognise(quads.map(q => ({ ...cropInfo(q), enhance:true })), rgba, width, height,
+      { batches:0, fill:0, run:0, decode:0, cols:0 }, () => {});
+  }
+
+  return { read, readAmounts, readDetails, setAmountModel, get hasAmountReader() { return !!amount; }, get amountReader() { return amountKind; }, get backend() { return useGPU ? "webgpu" : "wasm"; } };
 }
 
 // The pixels of a page picture (read once, then cut many amounts from it).
